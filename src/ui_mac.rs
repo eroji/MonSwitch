@@ -249,7 +249,9 @@ define_class!(
             // re-entered while it is held.
             if let Some(entry) = (index >= 0).then(|| state.displays.get(index as usize)).flatten()
             {
-                state.cfg.monitor = Some(entry.pattern.clone());
+                // `None` is a real choice: the panels here cannot be told apart
+                // by name, so the config saves nothing and `find_monitor` probes.
+                state.cfg.monitor = entry.pattern.clone();
             }
             self.read_targets(&state);
         }
@@ -966,15 +968,37 @@ impl App {
 
     /// Fill the monitor popup, selecting the panel the config names.
     fn fill_monitors(&self, state: &mut State) {
+        // Entries this method added itself, not the enumeration: a refresh that
+        // reuses the list (Reset) would otherwise append another copy of each.
+        state
+            .displays
+            .retain(|d| d.label != ddc::AUTO_LABEL && !d.label.ends_with(" (not connected)"));
+
+        // The IOAVService backend names panels properly, but a Mac docked to two
+        // identical displays lands in the same place Windows does every day: no
+        // pattern tells the panels apart, so a saved name is worth nothing here
+        // and `None` is the mode that works - `ddc::find_monitor` asks each panel
+        // for Input Select and drives the one that answers.
+        let nameable = state.displays.iter().any(|d| d.pattern.is_some());
+        if !nameable {
+            state.cfg.monitor = None;
+            state.displays.push(ddc::DisplayEntry {
+                label: ddc::AUTO_LABEL.to_string(),
+                pattern: None,
+            });
+        }
+
         // A `monitor` that matches nothing on the wire (that panel is switched
-        // off) still has to survive a Save, so it gets an entry of its own rather
-        // than being replaced by whatever happens to be connected.
-        if let Some(pattern) = state.cfg.monitor.as_deref()
+        // off) in a setup where names do work still has to survive a Save, so it
+        // gets an entry of its own rather than being replaced by whatever happens
+        // to be connected.
+        if nameable
+            && let Some(pattern) = state.cfg.monitor.as_deref()
             && !state.displays.iter().any(|d| matches_pattern(pattern, d))
         {
             state.displays.push(ddc::DisplayEntry {
                 label: format!("{pattern} (not connected)"),
-                pattern: pattern.to_string(),
+                pattern: Some(pattern.to_string()),
             });
         }
 
@@ -998,6 +1022,10 @@ impl App {
                     .iter()
                     .position(|d| matches_pattern(pattern, d))
             })
+            // Nothing the file names is on the wire. When no panel here has a
+            // unique name either, the auto entry is what Save writes, so that is
+            // what the popup shows.
+            .or_else(|| state.displays.iter().position(|d| d.pattern.is_none()))
             // With one panel, show it: "whichever single monitor is there" means
             // this one today.
             .or_else(|| (state.displays.len() == 1).then_some(0));
@@ -1012,8 +1040,10 @@ impl App {
             let current = match state.targets.current {
                 Some(value) => vesa::describe(value),
                 // A panel that will not say which input it is on is a normal
-                // panel, not a failed read.
-                None => "unknown".to_string(),
+                // panel, not a failed read. It is also not the config's own
+                // target: that would claim the monitor is already on what the
+                // user has only asked it to become.
+                None => "\u{2014}".to_string(),
             };
             label.setStringValue(&ns_str(&current));
         }
@@ -1025,13 +1055,13 @@ impl App {
         // editable, so unlike a popup this list is a convenience and not a ceiling:
         // anything else the panel answers to can still be typed in.
         if values.is_empty() {
-            values = (1..=0x1B)
-                .filter(|value| vesa::label(*value as u8).is_some())
-                .collect();
+            values = vesa::standard_inputs().into_iter().map(u16::from).collect();
         }
         // The saved value stays pickable even when the monitor does not list it,
-        // or opening the window would look like it had been changed.
-        if !values.contains(&target) {
+        // or opening the window would look like it had been changed. `0` is the
+        // exception and never an item: it means unset in the config and "no
+        // source" on some panels, so the field goes blank and Save refuses.
+        if target != 0 && !values.contains(&target) {
             values.push(target);
         }
 
@@ -1639,9 +1669,12 @@ fn combo_text(spec: &str) -> String {
 
 /// Does a config `monitor` pattern select this enumerated display? The same test
 /// `ddc::find_monitor` uses: the pattern it generated itself, or a
-/// case-insensitive substring of what the panel calls itself.
+/// case-insensitive substring of what the panel calls itself. An entry with no
+/// pattern (two panels the backend cannot name apart, or the auto entry) is
+/// matched only by a saved config that says the same thing about it.
 fn matches_pattern(pattern: &str, entry: &ddc::DisplayEntry) -> bool {
-    entry.pattern == pattern || entry.label.to_lowercase().contains(&pattern.to_lowercase())
+    entry.pattern.as_deref() == Some(pattern)
+        || entry.label.to_lowercase().contains(&pattern.to_lowercase())
 }
 
 // ---- process entry -------------------------------------------------------

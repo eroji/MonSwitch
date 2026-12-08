@@ -37,6 +37,20 @@ pub fn label(value: u8) -> Option<&'static str> {
     })
 }
 
+/// The input values this module has a name for, ascending.
+///
+/// This is the fallback a settings window offers when the monitor publishes no
+/// capability string, and nothing more: whatever the monitor's own `60(...)`
+/// list declares always wins, because this list is every input of every panel,
+/// not a claim about the one on the desk. `0x00` is deliberately absent - it
+/// means "no source" on some panels and "unset" in the config, so it must never
+/// be something a user can pick.
+pub fn standard_inputs() -> Vec<u8> {
+    (0x01..=0x1B)
+        .filter(|value| label(*value).is_some())
+        .collect()
+}
+
 /// Display form of an input value: its label when known, hex when not.
 ///
 /// The hex always leads: it is what the user cross-checks in the OSD and what
@@ -62,5 +76,20 @@ mod tests {
         assert_eq!(describe(0x12), "0x12 HDMI-2");
         assert_eq!(describe(0x1A), "0x1A USB-C");
         assert_eq!(describe(0x2A), "0x2A");
+    }
+
+    /// The fallback list a monitor with no capability string gets: the ports a
+    /// KVM switch is wired to have to be in it, `0x00` must never be, and the
+    /// combo box reads top to bottom, so it has to be ascending.
+    #[test]
+    fn fallback_list_offers_the_named_inputs_in_order() {
+        let inputs = standard_inputs();
+        for value in [0x0F, 0x11, 0x12, 0x1A] {
+            assert!(inputs.contains(&value), "0x{value:02X} is missing");
+        }
+        assert!(!inputs.contains(&0x00), "0x00 means unset, not an input");
+        assert!(inputs.is_sorted());
+        // Nothing unnamed sneaks in: the list is exactly what `label` covers.
+        assert!(inputs.iter().all(|value| label(*value).is_some()));
     }
 }

@@ -214,15 +214,36 @@ impl App {
 
     /// Fill the monitor combo, selecting the panel the config names.
     unsafe fn fill_monitors(&mut self, dialog: HWND) {
+        // Entries this method added itself, not the enumeration: a refresh that
+        // reuses the list (Reset) would otherwise append another copy of each.
+        self.displays
+            .retain(|d| d.label != ddc::AUTO_LABEL && !d.label.ends_with(" (not connected)"));
+
+        // Nothing on this machine has a unique name (the WinAPI backend reports
+        // every panel as "Generic PnP Monitor"), so a saved name is worth nothing
+        // here and `None` is the mode that works: `ddc::find_monitor` asks each
+        // panel for Input Select and drives the one that answers. Show and save
+        // that, rather than a name from a machine this is not.
+        let nameable = self.displays.iter().any(|d| d.pattern.is_some());
+        if !nameable {
+            self.cfg.monitor = None;
+            self.displays.push(ddc::DisplayEntry {
+                label: ddc::AUTO_LABEL.to_string(),
+                pattern: None,
+            });
+        }
+
         // A `monitor` that matches nothing on the wire (that panel is switched
-        // off) still has to survive a Save, so it gets an entry of its own rather
-        // than being replaced by whatever happens to be connected.
-        if let Some(pattern) = self.cfg.monitor.as_deref()
+        // off) in a setup where names do work still has to survive a Save, so it
+        // gets an entry of its own rather than being replaced by whatever happens
+        // to be connected.
+        if nameable
+            && let Some(pattern) = self.cfg.monitor.as_deref()
             && !self.displays.iter().any(|d| matches_pattern(pattern, d))
         {
             self.displays.push(ddc::DisplayEntry {
                 label: format!("{pattern} (not connected)"),
-                pattern: pattern.to_string(),
+                pattern: Some(pattern.to_string()),
             });
         }
 
@@ -249,6 +270,10 @@ impl App {
                     .iter()
                     .position(|d| matches_pattern(pattern, d))
             })
+            // Nothing the file names is on the wire. When no panel here has a
+            // unique name either, the auto entry is what Save writes, so that is
+            // what the combo shows.
+            .or_else(|| self.displays.iter().position(|d| d.pattern.is_none()))
             // With one panel, show it: "whichever single monitor is there" means
             // this one today.
             .or_else(|| (self.displays.len() == 1).then_some(0));
@@ -262,7 +287,9 @@ impl App {
         let current = match self.targets.current {
             Some(value) => vesa::describe(value),
             // A panel that will not say which input it is on is a normal panel,
-            // not a failed read.
+            // not a failed read. It is also not the config's own target: showing
+            // that would be claiming the monitor is already on what the user only
+            // asked it to become.
             None => "unknown".to_string(),
         };
         let current = wide(&current);
@@ -270,9 +297,17 @@ impl App {
 
         let target = self.cfg.target_input;
         let mut items: Vec<u16> = self.targets.values.iter().map(|v| *v as u16).collect();
+        // No capability string, or the read failed: offer every input `vesa`
+        // names. A shortcut to type from, not a claim about this panel - the
+        // monitor's own list above always wins when it has one.
+        if items.is_empty() {
+            items = vesa::standard_inputs().into_iter().map(u16::from).collect();
+        }
         // The saved value stays pickable even when the monitor does not list it,
-        // or opening the dialog would look like it had been changed.
-        if !items.contains(&target) {
+        // or opening the dialog would look like it had been changed. `0` is the
+        // exception and never an item: it means unset in the config and "no
+        // source" on some panels, so the field goes blank and Save refuses.
+        if target != 0 && !items.contains(&target) {
             items.push(target);
         }
         SendDlgItemMessageW(dialog, IDC_TARGET, CB_RESETCONTENT, 0, 0);
@@ -614,7 +649,9 @@ unsafe fn command(dialog: HWND, wparam: WPARAM) -> LRESULT {
         (IDC_MONITOR, CBN_SELCHANGE) => {
             let idx = SendDlgItemMessageW(dialog, IDC_MONITOR, CB_GETCURSEL, 0, 0);
             if let Some(entry) = (idx >= 0).then(|| app.displays.get(idx as usize)).flatten() {
-                app.cfg.monitor = Some(entry.pattern.clone());
+                // `None` is a real choice: the panels here cannot be told apart
+                // by name, so the config saves nothing and `find_monitor` probes.
+                app.cfg.monitor = entry.pattern.clone();
             }
             read_targets(dialog, app);
             TRUE as LRESULT
@@ -1201,9 +1238,12 @@ fn combo_text(spec: &str) -> String {
 
 /// Does a config `monitor` pattern select this enumerated display? The same test
 /// `ddc::find_monitor` uses: the pattern it generated itself, or a
-/// case-insensitive substring of what the panel calls itself.
+/// case-insensitive substring of what the panel calls itself. An entry with no
+/// pattern (two panels Windows cannot name apart, or the auto entry) is matched
+/// only by the pattern of a saved config that says the same thing about it.
 fn matches_pattern(pattern: &str, entry: &ddc::DisplayEntry) -> bool {
-    entry.pattern == pattern || entry.label.to_lowercase().contains(&pattern.to_lowercase())
+    entry.pattern.as_deref() == Some(pattern)
+        || entry.label.to_lowercase().contains(&pattern.to_lowercase())
 }
 
 /// The dialog's state as a borrow, or `None` once it has been freed. Every path
