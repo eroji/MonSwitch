@@ -144,7 +144,13 @@ const HOTKEY_SUBCLASS: usize = 1;
 /// the control that owes the user an answer is the one that carries the news, and a
 /// failed read says so in the field it could not fill rather than in a dialog the
 /// user would have to dismiss before seeing anything.
+///
+/// The target control names what it is waiting for: the capability read behind it
+/// retries up to three times, so on a flaky panel the wait for the input list runs
+/// to seconds, and plain `reading…` on both controls at once says nothing about
+/// which of them the user is looking at.
 const READING: &str = "reading\u{2026}";
+const READING_INPUTS: &str = "reading inputs\u{2026}";
 const COULD_NOT_READ: &str = "could not read";
 
 /// The tray balloon's text, shown once, the first time the window is minimised.
@@ -1364,9 +1370,11 @@ unsafe fn read_monitors(app: &mut App, dialog: HWND) {
     });
 }
 
-/// The selected monitor's current input and declared input list.
+/// The selected monitor's current input and declared input list. The status names
+/// the inputs because that read goes through the retried capability read and is
+/// the slower of the two.
 unsafe fn read_targets(app: &mut App, dialog: HWND) {
-    mark_targets(dialog, READING);
+    mark_targets(dialog, READING_INPUTS);
     let pattern = app.cfg.monitor.clone();
     spawn_job(app, dialog, move || {
         JobResult::Targets(ddc::read_targets(pattern.as_deref()).map_err(|e| format!("{e:#}")))
@@ -1397,8 +1405,9 @@ unsafe fn mark_monitors(dialog: HWND, text: &str) {
 unsafe fn mark_targets(dialog: HWND, text: &str) {
     let keep = control_text(dialog, IDC_TARGET);
     set_single_item(dialog, IDC_TARGET, text);
-    // The item is deliberately left unselected: selecting it would put "reading…"
-    // in the field, which is the opposite of what this control has to keep saying.
+    // The item is deliberately left unselected: selecting it would put the status
+    // text in the field, which is the opposite of what this control has to keep
+    // saying.
     let keep = wide(&keep);
     SetDlgItemTextW(dialog, IDC_TARGET, keep.as_ptr());
 }

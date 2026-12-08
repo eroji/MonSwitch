@@ -39,7 +39,7 @@ use objc2_app_kit::{
     NSComboBox, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
     NSFont, NSImage, NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton, NSStackView,
     NSStatusBar, NSStatusItem, NSTextField, NSTextFieldBezelStyle,
-    NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSWindow,
+    NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSWindow, NSWindowButton,
     NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -58,7 +58,13 @@ use std::sync::{Arc, Mutex};
 /// the control that owes the user an answer is the one that carries the news, and a
 /// failed read says so in the field it could not fill rather than in an alert the
 /// user would have to dismiss before seeing anything.
+///
+/// The target control names what it is waiting for: the capability read behind it
+/// retries up to three times, so on a flaky panel the wait for the input list runs
+/// to seconds, and plain `reading…` on both controls at once says nothing about
+/// which of them the user is looking at.
 const READING: &str = "reading\u{2026}";
+const READING_INPUTS: &str = "reading inputs\u{2026}";
 const COULD_NOT_READ: &str = "could not read";
 
 /// Window title, menu bar tooltip, the title of the menu bar menu and the title of
@@ -872,6 +878,22 @@ impl App {
         // it, a close AppKit gets to before `terminate:` releases the storage this
         // object holds a `Retained` to, and the next show would use it.
         unsafe { window.setReleasedWhenClosed(false) };
+        // The dead buttons go, rather than sitting there greyed. This is an
+        // accessory app: there is no Dock tile to minimise into, so a minimise
+        // button can only confuse, and zoom on a window sized to its rows and not
+        // resizable has nothing to zoom to. Close stays - it means Quit, with
+        // confirmation - and the style mask is left as it is: hiding the buttons
+        // is what the eye checks, and the mask is what keeps the window out of
+        // the paths that would use them anyway. Both calls are main-thread only,
+        // like everything AppKit here, and this window was just made on this one.
+        for which in [
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ] {
+            if let Some(button) = window.standardWindowButton(which) {
+                button.setHidden(true);
+            }
+        }
         window.setTitle(&ns_str(APP_TITLE));
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         window.setContentView(Some(&stack));
@@ -1053,9 +1075,9 @@ impl App {
         };
         let keep = combo.stringValue().to_string();
         combo.removeAllItems();
-        // The item is deliberately left unselected: selecting it would put
-        // "reading…" in the field, which is the opposite of what this control has
-        // to keep saying.
+        // The item is deliberately left unselected: selecting it would put the
+        // status text in the field, which is the opposite of what this control
+        // has to keep saying.
         // SAFETY: `addItemWithObjectValue:` retains the string it is given and only
         // ever reads it as the item's text; the combo owns its items from here on,
         // so the temporary `NSString` can go at the end of the call.
@@ -1184,16 +1206,16 @@ impl App {
         }
 
         let target = state.cfg.target_input;
-        // Only what this panel declared, and nothing else. A capability read that
-        // failed, or a string with no `60(...)`, leaves the list empty rather than
-        // filled with every MCCS input value: such a list is a claim about a monitor
-        // this app failed to ask. On macOS the string is never read at all (see
-        // `ddc::read_panel`), so the list is empty by design there and this field is
-        // the typed one. The saved value is never appended as an extra item either -
-        // a number left over from an old experiment must not reappear as if the
-        // monitor offered it. The field is editable and Save takes any number in it,
-        // so the value off the panel's own OSD is still one keystroke away, and the
-        // placeholder spells out the form.
+        // Only what this panel declared, and nothing else. A string with no
+        // `60(...)` leaves the list empty rather than filled with every MCCS input
+        // value: such a list is a claim about a monitor this app failed to ask. A
+        // capability read that failed outright never gets this far - the job ends
+        // on `could not read` in this control instead. The saved value is never
+        // appended as an extra item either - a number left over from an old
+        // experiment must not reappear as if the monitor offered it. The field is
+        // editable and Save takes any number in it, so the value off the panel's
+        // own OSD is still one keystroke away, and the placeholder spells out the
+        // form.
         let values: Vec<u16> = state.targets.values.iter().map(|v| *v as u16).collect();
 
         let Some(combo) = self.ivars().targets.get() else {
@@ -1261,8 +1283,10 @@ impl App {
     }
 
     /// The selected monitor's current input and declared input list, likewise.
+    /// The status names the inputs because that read goes through the retried
+    /// capability read and is the slower of the two.
     fn read_targets(&self, state: &mut State) {
-        self.mark_targets(READING);
+        self.mark_targets(READING_INPUTS);
         let pattern = state.cfg.monitor.clone();
         self.spawn_job(state, move || {
             JobResult::Targets(ddc::read_targets(pattern.as_deref()).map_err(|e| format!("{e:#}")))

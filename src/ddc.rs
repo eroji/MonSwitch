@@ -150,38 +150,52 @@ where
 /// Takes `&mut` because every DDC read does, and is deliberately free of any
 /// choice about *which* panel to ask: that is [`find_monitor`]'s job.
 ///
-/// On macOS there is nothing to ask and no cheap way to be told so: the gate
-/// below makes this answer "the panel said nothing", the same answer a panel that
-/// will not talk gives.
+/// Retries up to three attempts, 200 ms apart, and returns the first one that
+/// answers. That is not decoration: this is what makes the read work on macOS at
+/// all. Measured on a real Mac against the panel whose input list came out empty
+/// without it:
+///
+/// ```text
+/// attempt 1: DDC/CI error: DDC/CI checksum mismatch after 264 ms
+/// attempt 2: DDC/CI error: invalid DDC/CI length after 194 ms
+/// attempt 3: 1142 bytes in 2863 ms   … model(PG32UCWM) … 60(0F 11 12 1A)
+/// ```
+///
+/// The first attempts commonly fail with a checksum or length error and the third
+/// answers, a few seconds in, so asking once was exactly what made the macOS list
+/// empty and cost the user a minute of their life to find out. A flaky-but-alive
+/// panel now costs under 4 s; a panel that is truly silent costs three transport
+/// timeouts before the same `None` a single attempt would have returned, and it
+/// pays that in its own [`probe_panels`] worker, so one bad panel cannot make the
+/// others wait.
 pub fn read_panel(display: &mut Display) -> Option<Panel> {
-    // The capability string is a Windows read, and only because the Windows
-    // backend needs it: WinAPI reads no EDID, so `model(...)` is the only name a
-    // Windows panel has and `60(...)` the only list of what it takes. macOS has
-    // both from the EDID its own backend already parsed into `DisplayInfo`, and
-    // its capability read is not one that fails fast: `ddc-macos` blocks in the
-    // transport until it times out, tens of seconds per panel, for a string that
-    // then yields nothing. A settings window must not spend a minute on the wire
-    // to learn nothing, so on that platform nothing is asked and every caller
-    // falls back the way it already does for a silent panel - identity from
-    // `DisplayInfo::model_name` or the id, no declared inputs, which is what
-    // leaves the target control with no items and a field the user types in.
-    if !cfg!(target_os = "windows") {
-        return None;
-    }
-    let string = match display.handle.capabilities_string() {
-        Ok(string) => string,
-        Err(e) => {
-            log(&format!(
-                "capabilities read failed on {}: {e}",
-                display.info.id
-            ));
-            return None;
+    // The last transport error, kept only for the log line after the third
+    // failure: three complaints about one read is three lines too many.
+    let mut last_error = String::new();
+    for attempt in 1..=3 {
+        if attempt > 1 {
+            // A short gap so a panel still chewing on the previous request gets
+            // a moment before the next one lands on the wire.
+            thread::sleep(Duration::from_millis(200));
         }
-    };
-    Some(Panel {
-        model: caps::model_name(&string),
-        values: caps::parse_input_values(&string),
-    })
+        match display.handle.capabilities_string() {
+            Ok(string) => {
+                return Some(Panel {
+                    model: caps::model_name(&string),
+                    values: caps::parse_input_values(&string),
+                });
+            }
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    // Three attempts, no answer: the same silence the callers already handle,
+    // reached the honest way, and logged as a retried read so the line says the
+    // panel was asked three times rather than once.
+    log(&format!(
+        "capabilities read failed on {} after 3 attempts: {last_error}",
+        display.info.id
+    ));
+    None
 }
 
 /// The capability string's name for a panel that was read, as `describe` and the
@@ -325,9 +339,10 @@ fn choose(pattern: Option<&str>, displays: &[Display]) -> Result<(usize, Vec<Opt
     // (its name, its input list, and the listing in step 5) rather than read
     // once per question. A probe thread that died or a panel that vanished
     // between the two enumerations reads as the same silence as a panel that
-    // would not answer. On macOS `read_panel` asks for nothing at all, so this
-    // costs a thread per panel and returns the empty answer, and steps 3 and 4
-    // below are what chooses there.
+    // would not answer. Every platform asks with the same three attempts (see
+    // [`read_panel`]), so a flaky-but-alive panel answers here instead of being
+    // mistaken for a silent one, and steps 3 and 4 below are what choose when a
+    // panel stays silent through all of them.
     let panels: Vec<Option<Panel>> = probe_panels(count, read_panel)
         .into_iter()
         .map(|read| read.flatten())
@@ -526,13 +541,13 @@ fn ambiguous(
 /// Every connected monitor, for a combo box.
 ///
 /// Reads every panel's capability string, which is where the only name a Windows
-/// panel has is written - on macOS [`read_panel`] asks for nothing, so the labels
-/// there come from the EDID name the backend already read, or the id. That read is
-/// a DDC transaction per panel, all of them run at once by [`probe_panels`] so a
-/// sleeping panel cannot hold the combo empty for its timeout and then hand over to
-/// the next sleeper's; both settings windows still run this on a worker thread
-/// rather than in the window procedure, because the caller cannot pump window
-/// messages while it waits either way.
+/// panel has is written - macOS panels answer the same read, flakily, and it is
+/// the string behind the input lists below - so every platform is asked, through
+/// [`read_panel`]'s retries. That read is a DDC transaction per panel, all of
+/// them run at once by [`probe_panels`] so a sleeping panel cannot hold the combo
+/// empty for its timeout and then hand over to the next sleeper's; both settings
+/// windows still run this on a worker thread rather than in the window procedure,
+/// because the caller cannot pump window messages while it waits either way.
 pub fn list_displays() -> Result<Vec<DisplayEntry>> {
     let displays = Display::enumerate();
     if displays.is_empty() {
@@ -702,11 +717,15 @@ fn shortest_unique(name: &str, others: &[String]) -> Option<String> {
 
 /// Read the current input and the declared input list from one monitor.
 ///
-/// Both reads are soft. A panel with no Input Select, or one whose capability
-/// string the transport truncates, is a normal monitor, not a failed request:
-/// `values` stays empty, which leaves the UI's target control with no items to
-/// offer, `current` becomes `None`, which the UI shows as unknown rather than a
-/// guessed value, and the log says what could not be read.
+/// Both reads are soft where silence is a real answer: a panel with no Input
+/// Select, or one whose capability string declares no `60(...)`, is a normal
+/// monitor, not a failed request - `values` stays empty, which leaves the UI's
+/// target control with no items to offer, `current` becomes `None`, which the UI
+/// shows as unknown rather than a guessed value, and the log says what could not
+/// be read. What is *not* soft is a capability read that failed outright on all
+/// three [`read_panel`] attempts: an empty list would claim the panel declared
+/// nothing, so the error goes back to the window and the target control ends on
+/// `could not read`.
 pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     let (mut mon, panel) = find_monitor(monitor)?;
 
@@ -721,15 +740,18 @@ pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     // Picking the panel usually meant reading this string already, so its input
     // list is used rather than asking the same panel twice. Empty means either that
     // the string declares nothing (a real answer, and the fallback below reads it
-    // again to find out nothing new), that the panel was chosen without a read at
-    // all - matched by name, or the only one here - or that this is macOS, where
-    // neither read is made and the list is always empty.
+    // again to find out nothing new) or that the panel was chosen without a read
+    // at all - matched by name, or the only one here.
     let values = if !panel.values.is_empty() {
         panel.values
     } else {
         match read_panel(&mut mon) {
             Some(read) => read.values,
-            None => Vec::new(),
+            // Three attempts and no answer is not "no inputs declared", and the
+            // window has to tell the two apart: this Err is what ends the target
+            // control on `could not read` instead of an empty list that looks
+            // like an answer.
+            None => bail!("could not read the capabilities: no answer in 3 attempts"),
         }
     };
 
@@ -820,9 +842,10 @@ pub fn apply(cfg: &Config) -> Result<String> {
 ///
 /// The symptom this answers: on macOS the capability read can block for the full
 /// transport timeout (~30 s) and then return nothing, while the same panel answers
-/// instantly on Windows. [`read_panel`] cannot tell the operator which situation a
-/// desk is in - on macOS it deliberately asks nothing at all - so this asks the
-/// question directly, three times per panel, and prints how long each answer took.
+/// instantly on Windows. [`read_panel`] retries three times but logs only the last
+/// complaint, so it cannot tell the operator which situation a desk is in - so this
+/// asks the question directly, three times per panel, and prints how long each
+/// answer took.
 /// "Slow but works", "always empty" and "the call is not implemented and blocks"
 /// are three different futures for the macOS window's input list, and only the
 /// timings separate them.
