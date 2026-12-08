@@ -1,0 +1,24 @@
+[package]
+name = "monswitch"
+version = "0.1.0"
+edition = "2024"
+description = "Global hotkey that switches a monitor's input over DDC/CI (Windows + macOS)"
+
+[dependencies]
+anyhow = "1"
+# Only the backends we want: WinAPI on Windows, IOAVService on macOS.
+# (The default "nvapi" backend would list the same monitor a second time on NVIDIA cards.)
+ddc-hi = { version = "0.4.1", default-features = false, features = ["ddc-winapi", "ddc-macos"] }
+dirs = "7"
+global-hotkey = "0.11"
+serde = { version = "1", features = ["derive"] }
+tao = "0.38"
+toml = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
