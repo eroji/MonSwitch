@@ -42,6 +42,7 @@ first launch with `xattr -dr com.apple.quarantine /Applications/MonSwitch.app`
 | `monswitch switch` | Does exactly what the hotkey does, once |
 | `monswitch config` | Prints the config file path |
 | `monswitch caps` | Dumps each monitor's capability string and how long the read took — for diagnosing a panel that will not list its inputs |
+| `MonSwitch.exe /install` | Windows only: copies the exe to `%LOCALAPPDATA%\Programs\MonSwitch`, points the login entry at it and adds a Start-menu entry; `/uninstall` reverses it |
 
 The first time it runs, it writes a config template here:
 
@@ -118,25 +119,34 @@ put a window in front of you; double-clicking the app still opens one.
 Both of those point at **where the executable is at the time you tick the box**, so keep it
 somewhere permanent first (`%LOCALAPPDATA%\Programs\MonSwitch\` on Windows,
 `/Applications/MonSwitch.app` on macOS). Move the file afterwards and the entry points at
-nothing; retick it from the new location. On Windows **Install…** does that move for you,
-from the same window (below).
+nothing; retick it from the new location. On Windows `MonSwitch.exe /install` does that move
+for you (below).
 
 An entry written by an older build has no `--tray`, so the box reads unticked and the next
 Save replaces it with one that does.
 
 ## Install it (Windows)
 
-A downloaded exe runs from wherever it happens to be. **Install…** copies it to
-`%LOCALAPPDATA%\Programs\MonSwitch\MonSwitch.exe`, points the login entry at the copy and
-adds a Start-menu entry. No elevation, no MSI, nothing machine-wide. It then asks whether to
-hand over to the installed copy — say yes, because until this one exits it owns the hotkey,
-and the two cannot both run.
+A downloaded exe runs from wherever it happens to be. From a command prompt in its folder,
 
-In the installed copy the same button reads **Uninstall…**: it removes the login entry and
-the Start-menu entry and schedules its own file for deletion at the next restart, since a
-process cannot delete the image it is running. The config in `%APPDATA%\monswitch` is kept
-either way. There is no such button on macOS — moving `MonSwitch.app` into
-`/Applications` is the whole install there.
+```
+.\MonSwitch.exe /install
+```
+
+copies it to `%LOCALAPPDATA%\Programs\MonSwitch\MonSwitch.exe`, points the login entry at the
+copy with `--tray` and adds a Start-menu entry, printing each of those as it goes. No
+elevation, no MSI, nothing machine-wide, and no window: the console is the interface, and a
+step that failed makes the command exit non-zero. `--install` is the same flag spelled the
+GNU way. The installed copy is not started and a running copy is not stopped — the install
+says so if one is out there, and the installed copy takes over at the next login, or now if
+you quit the running one and start the installed one.
+
+In the installed copy, `.\MonSwitch.exe /uninstall` (or `--uninstall`) takes it back: the
+login entry and the Start-menu entry go immediately, and the file itself at the next restart,
+since a process cannot delete the image it is running. Run from anywhere else it refuses —
+there is nothing there to uninstall. The config in `%APPDATA%\monswitch` is kept either way.
+There is no installer on macOS — moving `MonSwitch.app` into `/Applications` is the whole
+install there.
 
 ## Manual checklist
 
@@ -167,12 +177,14 @@ Run this on each machine after installing a build; nothing in CI can click a con
    the old combo back. Pressing a plain letter says it needs a modifier.
 10. Tick the login box, Save, sign out and back in: nothing appears on screen, the item is
     in the tray / menu bar and the hotkey works.
-11. Windows only, from a copy outside `%LOCALAPPDATA%\Programs`: **Install…** names the folder
-    it will use, then that folder holds `MonSwitch.exe`, `HKCU\...\Run\monswitch` names it with
-    `--tray`, the Start-menu entry starts it, and the copy that installed it has exited.
-12. Windows only, from the installed copy: the button reads **Uninstall…**, the login entry and
-    the Start-menu entry are gone as soon as it is confirmed, the file is gone after a restart,
-    and the config is where it always was.
+11. Windows only, from a copy outside `%LOCALAPPDATA%\Programs`: `.\MonSwitch.exe /install`
+    prints the folder it copied to, that folder holds `MonSwitch.exe`, `HKCU\...\Run\monswitch`
+    names it with `--tray`, the Start-menu entry starts it, and no running copy was stopped.
+    Running `/install` from the installed copy again exits non-zero and says it is already
+    installed.
+12. Windows only, from the installed copy: `.\MonSwitch.exe /uninstall` reports the login entry
+    and the Start-menu entry gone as soon as it prints, the file is gone after a restart, the
+    config is where it always was, and `/uninstall` from any other copy refuses.
 
 ## Platform behaviour you should know
 
@@ -186,5 +198,5 @@ Run this on each machine after installing a build; nothing in CI can click a con
   is ever re-read on the main thread, so a sleeping monitor cannot freeze the window; the
   control just keeps saying `reading…` until the panel answers or the job comes back empty.
 - The autostart entry on both platforms runs the same binary you are using, with `--tray`.
-  Move or rename the binary and retick the box; on Windows **Install…** is what puts the
+  Move or rename the binary and retick the box; on Windows `/install` is what puts the
   binary somewhere it will not be moved, on macOS there is no installer to do it for you.

@@ -9,6 +9,11 @@
 
 mod ddc;
 mod hotkey;
+// The per-user Windows installer: `/install` and `/uninstall` in the argument
+// match below. It shares the Run-key helpers with `ui_win`'s autostart checkbox,
+// and it is not built for any other target.
+#[cfg(windows)]
+mod install;
 // Each platform's settings UI is its own windowing API: Win32 in `ui_win`,
 // AppKit in `ui_mac`. Both own the process for as long as they run, and neither
 // is built for the other's target.
@@ -163,6 +168,7 @@ USAGE:
   monswitch switch     do what the hotkey does, once
   monswitch config     print the config file path
   monswitch caps       dump each monitor's capability string (diagnostic)
+  MonSwitch.exe /install   install for this user and start it at login; /uninstall reverses it
 
 config: {}",
         config::config_path().display()
@@ -206,6 +212,30 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // The installer is a flag, not a button: `/install` copies this exe to
+    // `%LOCALAPPDATA%\Programs\MonSwitch` and points the login entry and the
+    // Start menu at the copy; `/uninstall` takes that back. Windows has always
+    // spelt its switches with a slash and ignores their case, so both spellings
+    // are taken and the comparison ignores case. Everything the two do prints
+    // as it goes; a failure ends the command non-zero, logged like every other.
+    #[cfg(windows)]
+    {
+        let flag = args.first().map(|a| a.to_ascii_lowercase());
+        let finished = match flag.as_deref() {
+            Some("/install") | Some("--install") => Some(install::install()),
+            Some("/uninstall") | Some("--uninstall") => Some(install::uninstall()),
+            _ => None,
+        };
+        if let Some(result) = finished {
+            if let Err(e) = result {
+                log(&format!("error: {e:#}"));
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+    }
+
     let result = match args.first().map(String::as_str) {
         // No argument is the double-click: the window comes up. `--tray` is what
         // the app itself writes into the login entry, and `run` has always meant
