@@ -11,9 +11,6 @@
 #                against mingw's Win32 import libraries and the .exe runs on
 #                Windows 10+ like any other. MSVC would need a Windows machine
 #                or cargo-xwin; nothing here depends on MSVC-only tooling.
-# publish:github release stage: hands the two build artifacts to a GitHub
-#                Release on the mirror so people without a GitLab account can
-#                download them. Builds nothing.
 #
 # When a pipeline runs: every push to a branch creates one, and in it only `test`
 # runs, so ordinary commits are checked. The two build jobs are release-only: a
@@ -22,8 +19,7 @@
 #
 #   git tag v0.1.2 && git push origin v0.1.2
 #
-# Download the artifacts from Build > Pipelines > the pipeline, or from the
-# GitHub Release that a tag pipeline publishes.
+# Download the artifacts from Build > Pipelines > the pipeline.
 #
 # Mac Studio runner, once (shell executor, tag `macos`):
 #   brew install gitlab-runner
@@ -47,7 +43,7 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH
 
-stages: [build, release]
+stages: [build]
 
 # Pure logic on the shared runner: no DDC backend, no window server, no Xcode.
 # Same rust image as build:windows so the two cannot drift.
@@ -172,99 +168,3 @@ build:windows:
     - x86_64-w64-mingw32-objdump -h target/x86_64-pc-windows-gnu/release/monswitch.exe | grep -q '\.rsrc'
     - mkdir -p dist
     - cp target/x86_64-pc-windows-gnu/release/monswitch.exe dist/MonSwitch.exe
-
-# Publishes the two artifacts as a GitHub Release on the mirror, so anyone can
-# download a build without a GitLab account. Nothing is compiled here: GitLab is
-# the only builder, GitHub only stores the files.
-#
-# The human has to create two CI/CD variables (Settings > CI/CD > Variables):
-#
-#   GITHUB_TOKEN  Fine-grained PAT for the account that owns the mirror, limited
-#                 to that repository, permission Contents: Read and write.
-#                 Save it masked and protected.
-#   GITHUB_REPO   owner/name of the mirror, e.g. jimmy/monswitch.
-#
-# The job does nothing on a branch: the rules below keep it out of branch
-# pipelines entirely, and a web run carries no tag, so it prints a line and
-# exits without touching GitHub. Only a vMAJOR.MINOR.PATCH tag publishes.
-publish:github:
-  stage: release
-  # Same rules as the two build jobs.
-  rules:
-    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
-    - if: $CI_PIPELINE_SOURCE == "web"
-  # needs (not just the stage) so both artifact sets are in the workspace:
-  # dist/MonSwitch.exe from build:windows and dist/MonSwitch.app from
-  # build:macos, both under the same dist/ prefix.
-  needs: [build:macos, build:windows]
-  image: rust:1-slim
-  # A cancel between create and upload leaves a release with one file on it.
-  interruptible: false
-  variables:
-    # gh is not in Debian's default install and the image is slim, so it comes
-    # from the release tarball below; the URL is versioned, so this pin is what
-    # makes the job reproducible. Bump it deliberately.
-    GH_VERSION: "2.106.1"
-  script:
-    # A web run has no tag: CI_COMMIT_REF_SLUG is a branch name there, and a
-    # release named after a branch would be noise.
-    - |
-      if [ -z "$CI_COMMIT_TAG" ]; then
-        echo "no tag on this pipeline (source: $CI_PIPELINE_SOURCE); nothing to publish"
-        exit 0
-      fi
-    # `zip` is missing from rust:1-slim too, and unlike gh it is in apt, so
-    # this job is the only place that installs it. Guarded so a base image that
-    # ships zip costs nothing.
-    - |
-      if ! command -v zip >/dev/null; then
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends zip >/dev/null
-      fi
-    # The tarball's top-level folder is versioned; --strip-components drops it
-    # so the binary is always /tmp/gh/bin/gh. The runner runs every script line
-    # in one shell, so this PATH is still in effect where gh is called.
-    - |
-      curl -fsSL -o /tmp/gh.tgz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
-      mkdir -p /tmp/gh
-      tar -xzf /tmp/gh.tgz -C /tmp/gh --strip-components=1
-      export PATH="/tmp/gh/bin:$PATH"
-      gh --version
-    # Re-zip under release-friendly names. Zipping from inside dist/ is what
-    # puts MonSwitch.exe / MonSwitch.app at the top level of the archive rather
-    # than under a dist/ folder; the .app has to go in as a tree.
-    - |
-      test -s dist/MonSwitch.exe
-      test -d dist/MonSwitch.app
-      WIN="MonSwitch-$CI_COMMIT_REF_SLUG-windows-x64.zip"
-      MAC="MonSwitch-$CI_COMMIT_REF_SLUG-macos-arm64.zip"
-      (cd dist && zip -qr "../$WIN" MonSwitch.exe)
-      (cd dist && zip -qr "../$MAC" MonSwitch.app)
-      ls -l "$WIN" "$MAC"
-    # Body of the release. Quoted heredoc: the backticked xattr command must
-    # reach GitHub verbatim.
-    - |
-      cat > release-notes.md <<'NOTES'
-      Prebuilt MonSwitch binaries for this release, built by the GitLab pipeline for this tag.
-
-      - **Windows** `MonSwitch-<tag>-windows-x64.zip`: the binary is unsigned, so SmartScreen warns on the first run. "More info" then "Run anyway".
-      - **macOS** (Apple Silicon) `MonSwitch-<tag>-macos-arm64.zip`: unsigned, so Gatekeeper blocks the download. After unzipping, clear the flag with `xattr -dr com.apple.quarantine MonSwitch.app`.
-
-      The source of truth is the GitLab pipeline that built these files; this repository is a mirror.
-      NOTES
-    # gh reads GH_TOKEN, hence the rename. Exported in the script rather than
-    # declared under `variables:` because GitLab does not expand a predefined
-    # variable into another variable's value there.
-    #
-    # create is expected to fail when the tag was published before (a retried
-    # pipeline), so it is tolerated; upload --clobber is the idempotent part.
-    # No --generate-notes: gh would generate a changelog instead of taking the
-    # body written above.
-    - |
-      export GH_TOKEN="$GITHUB_TOKEN"
-      gh release create "$CI_COMMIT_TAG" \
-        --repo "$GITHUB_REPO" \
-        --title "MonSwitch $CI_COMMIT_TAG" \
-        --notes-file release-notes.md || true
-      gh release upload "$CI_COMMIT_TAG" "$WIN" "$MAC" --repo "$GITHUB_REPO" --clobber
-      echo "published: https://github.com/$GITHUB_REPO/releases/tag/$CI_COMMIT_TAG"
