@@ -722,10 +722,13 @@ fn shortest_unique(name: &str, others: &[String]) -> Option<String> {
 /// monitor, not a failed request - `values` stays empty, which leaves the UI's
 /// target control with no items to offer, `current` becomes `None`, which the UI
 /// shows as unknown rather than a guessed value, and the log says what could not
-/// be read. What is *not* soft is a capability read that failed outright on all
-/// three [`read_panel`] attempts: an empty list would claim the panel declared
-/// nothing, so the error goes back to the window and the target control ends on
-/// `could not read`.
+/// be read. A capability read that failed outright on all three [`read_panel`]
+/// attempts is soft the same way: the list stays empty and the failure goes to
+/// the log, because throwing away a `current` the panel *did* answer with is the
+/// worse outcome - that is what an `Err` here used to do, and the window paid
+/// for it by blanking the current value as well as the list. What stays an error
+/// is never reaching the panel at all: enumeration or the pick failing means
+/// there is no monitor to say anything about, and the window has to say that.
 pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     let (mut mon, panel) = find_monitor(monitor)?;
 
@@ -747,11 +750,15 @@ pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     } else {
         match read_panel(&mut mon) {
             Some(read) => read.values,
-            // Three attempts and no answer is not "no inputs declared", and the
-            // window has to tell the two apart: this Err is what ends the target
-            // control on `could not read` instead of an empty list that looks
-            // like an answer.
-            None => bail!("could not read the capabilities: no answer in 3 attempts"),
+            // Three attempts and no answer leaves the list empty, which the UI
+            // shows as no items with the field still editable: what the panel
+            // declared is unknown, but what it answered for 0x60 above stands.
+            // An `Err` from here used to blank that as well, which is how a
+            // working current value got lost over a missing list.
+            None => {
+                log("input list unreadable; the target control keeps no items");
+                Vec::new()
+            }
         }
     };
 

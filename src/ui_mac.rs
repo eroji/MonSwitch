@@ -15,9 +15,11 @@
 //! menu's Quit ends it without asking.
 //!
 //! There is no status text. Progress is drawn inside the control that is waiting
-//! (`reading…` as the monitor popup's only item, `could not read` when the read
-//! failed) and anything the user has to act on is an alert, because a window this
-//! small is looked at, not read.
+//! (`reading…` as the monitor popup's only item, `could not read` when the
+//! monitor list failed) and anything the user has to act on is an alert, because
+//! a window this small is looked at, not read. The target combo is the one
+//! exception: whatever a read brings back or fails to bring back, that field
+//! stays a number the user can pick or type, and its bad news goes to the log.
 //!
 //! DDC/CI is why there are job threads here too: a VCP read or write can block
 //! for a second on a panel that has stopped answering and tens of seconds on one
@@ -53,11 +55,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-/// What a control says while its read is in flight, and what it says when the read
-/// came back with nothing. There is no status line to write either of them in, so
-/// the control that owes the user an answer is the one that carries the news, and a
-/// failed read says so in the field it could not fill rather than in an alert the
-/// user would have to dismiss before seeing anything.
+/// What a control says while its read is in flight, and what the monitor popup
+/// says when its read came back with nothing. There is no status line to write
+/// either of them in, so the control that owes the user an answer is the one
+/// that carries the news, and a failed monitor list says so in the popup it
+/// could not fill rather than in an alert the user would have to dismiss before
+/// seeing anything. The target combo never says `could not read`: its field is
+/// the one the user has to be able to type a number into whatever the read
+/// did or did not bring back, so an input read that failed says so in the log
+/// and leaves the field as it stands.
 ///
 /// The target control names what it is waiting for: the capability read behind it
 /// retries up to three times, so on a flaky panel the wait for the input list runs
@@ -249,8 +255,8 @@ define_class!(
         }
     }
 
-    // SAFETY: `windowShouldClose:` has the declared signature and the protocol
-    // requires nothing else.
+    // SAFETY: `windowShouldClose:` and `windowShouldMiniaturize:` have the
+    // signatures the protocol declares, and both are optional ones.
     unsafe impl NSWindowDelegate for App {
         /// The red button is the window's way out, so it is: it asks, and a yes
         /// ends the process. Answering `false` keeps the window for the Cancel
@@ -269,6 +275,25 @@ define_class!(
             } else {
                 false
             }
+        }
+
+        /// The yellow button hides the window instead of minimising it. This is
+        /// an accessory app: it has no Dock tile, so a real minimisation would
+        /// park the window on a Dock that is not there and leave it unreachable
+        /// except through the menu bar item. `orderOut:` followed by a `false`
+        /// is the honest equivalent of the Windows build's minimise-to-tray,
+        /// and the menu's Settings… brings the window straight back - the same
+        /// round trip, with the hide named after what it actually is. The
+        /// `false` is what stops AppKit starting its own minimise once the
+        /// window is already off screen.
+        #[unsafe(method(windowShouldMiniaturize:))]
+        fn window_should_miniaturize(&self, window: &NSWindow) -> bool {
+            // `orderOut:` takes a nil sender here: nothing is being sent back,
+            // the window is just being taken out of the screen order.
+            window.orderOut(None);
+            // No early `return`: the macro converts the trailing expression to
+            // AppKit's `BOOL`, like the close above.
+            false
         }
     }
 
@@ -372,17 +397,21 @@ define_class!(
                                 target = vesa::describe(value),
                             ));
                         }
-                        // A read that failed says so in the control it could not
-                        // fill and keeps the reason for the log: an alert here
+                        // A failed monitor list says so in the popup it could
+                        // not fill and keeps the reason for the log: an alert
                         // would interrupt a window that is only trying to show
-                        // itself, and would not say which of the two reads broke.
+                        // itself, and would not say which of the two reads
+                        // broke. The failed input read keeps only the log half
+                        // - the target field stays the number the user reads
+                        // and edits, and `fill_targets` takes the in-flight
+                        // row back out of its list without touching the text.
                         JobResult::DisplayList(Err(e)) => {
                             log(&format!("could not read the monitors: {e}"));
                             self.mark_monitors(COULD_NOT_READ);
                         }
                         JobResult::Targets(Err(e)) => {
                             log(&format!("could not read the monitor: {e}"));
-                            self.mark_targets(COULD_NOT_READ);
+                            self.fill_targets(&mut state);
                         }
                         // A switch is an answer to something the user asked for, and
                         // the window may be closed while it is in flight, so it has
@@ -862,14 +891,17 @@ impl App {
         // SAFETY: `initWithContentRect:` is the window's designated initialiser,
         // the rect is a placeholder until `fittingSize` decides the real one, and
         // leaving `Resizable` out of the mask is what stops the content being
-        // dragged to a size this layout was not built for. `Miniaturizable` is out
-        // too, so there is no minimise button to send this drawer to the Dock, and
-        // `Closable` is the window's way out: `windowShouldClose:` asks, then quits.
+        // dragged to a size this layout was not built for. `Miniaturizable` is in
+        // so the yellow button is live, and `windowShouldMiniaturize:` below is
+        // what turns the press into a hide; `Closable` is the window's way out:
+        // `windowShouldClose:` asks, then quits.
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
                 NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(CONTENT_WIDTH, 200.0)),
-                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+                NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Miniaturizable,
                 NSBackingStoreType::Buffered,
                 false,
             )
@@ -878,21 +910,15 @@ impl App {
         // it, a close AppKit gets to before `terminate:` releases the storage this
         // object holds a `Retained` to, and the next show would use it.
         unsafe { window.setReleasedWhenClosed(false) };
-        // The dead buttons go, rather than sitting there greyed. This is an
-        // accessory app: there is no Dock tile to minimise into, so a minimise
-        // button can only confuse, and zoom on a window sized to its rows and not
-        // resizable has nothing to zoom to. Close stays - it means Quit, with
-        // confirmation - and the style mask is left as it is: hiding the buttons
-        // is what the eye checks, and the mask is what keeps the window out of
-        // the paths that would use them anyway. Both calls are main-thread only,
-        // like everything AppKit here, and this window was just made on this one.
-        for which in [
-            NSWindowButton::MiniaturizeButton,
-            NSWindowButton::ZoomButton,
-        ] {
-            if let Some(button) = window.standardWindowButton(which) {
-                button.setHidden(true);
-            }
+        // Zoom is the dead button here, rather than sitting there greyed: on a
+        // window sized to its rows and not resizable there is nothing to zoom
+        // to. Minimise stays visible and enabled - the yellow button is what
+        // the user reaches for to get the window off screen - and
+        // `windowShouldMiniaturize:` gives it the behaviour an accessory app
+        // can actually honour. The call is main-thread only, like everything
+        // AppKit here, and this window was just made on this one.
+        if let Some(button) = window.standardWindowButton(NSWindowButton::ZoomButton) {
+            button.setHidden(true);
         }
         window.setTitle(&ns_str(APP_TITLE));
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
@@ -1065,10 +1091,13 @@ impl App {
         popup.selectItemAtIndex(0);
     }
 
-    /// The target combo's list, likewise. The field's own text is put back exactly
-    /// as it was: the read is about what the panel offers, not about what the user
-    /// is configured to switch to, and `removeAllItems` takes the value with it. A
-    /// read that hid the number would look like a lost setting.
+    /// The target combo's list, reduced to the one in-flight row; this is the
+    /// only thing the control ever says about a read, because the field itself
+    /// is the user's and keeps its text either way. The field's own text is put
+    /// back exactly as it was: the read is about what the panel offers, not
+    /// about what the user is configured to switch to, and `removeAllItems`
+    /// takes the value with it. A read that hid the number would look like a
+    /// lost setting.
     fn mark_targets(&self, text: &str) {
         let Some(combo) = self.ivars().targets.get() else {
             return;
@@ -1208,14 +1237,15 @@ impl App {
         let target = state.cfg.target_input;
         // Only what this panel declared, and nothing else. A string with no
         // `60(...)` leaves the list empty rather than filled with every MCCS input
-        // value: such a list is a claim about a monitor this app failed to ask. A
-        // capability read that failed outright never gets this far - the job ends
-        // on `could not read` in this control instead. The saved value is never
-        // appended as an extra item either - a number left over from an old
-        // experiment must not reappear as if the monitor offered it. The field is
-        // editable and Save takes any number in it, so the value off the panel's
-        // own OSD is still one keystroke away, and the placeholder spells out the
-        // form.
+        // value: such a list is a claim about a monitor this app failed to ask.
+        // A capability read that never answered arrives the same way - empty -
+        // with the current input still whatever the 0x60 read gave, because an
+        // unreadable list is worth less than the value the panel did answer
+        // with. The saved value is never appended as an extra item either - a
+        // number left over from an old experiment must not reappear as if the
+        // monitor offered it. The field is editable and Save takes any number
+        // in it, so the value off the panel's own OSD is still one keystroke
+        // away, and the placeholder spells out the form.
         let values: Vec<u16> = state.targets.values.iter().map(|v| *v as u16).collect();
 
         let Some(combo) = self.ivars().targets.get() else {
