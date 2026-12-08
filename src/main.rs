@@ -219,13 +219,19 @@ fn main() {
             .and_then(|s| parse_num(s))
             .and_then(|v| {
                 let pattern = load_config().ok().and_then(|c| c.monitor);
-                let (mut mon, panel) = ddc::find_monitor(pattern.as_deref())?;
-                mon.handle.set_vcp_feature(ddc::INPUT_SELECT, v)?;
-                println!(
-                    "input set to 0x{v:02X} on {}",
-                    ddc::describe(&mon, panel.model.as_deref())
-                );
-                Ok(())
+                // The lock covers the pick and the write as one transaction:
+                // `find_monitor` may probe every panel's capability string, and
+                // the handle it chose is the one written through. See
+                // `ddc::with_ddc` for what that keeps off a panel's wire.
+                ddc::with_ddc(|| {
+                    let (mut mon, panel) = ddc::find_monitor(pattern.as_deref())?;
+                    mon.handle.set_vcp_feature(ddc::INPUT_SELECT, v)?;
+                    println!(
+                        "input set to 0x{v:02X} on {}",
+                        ddc::describe(&mon, panel.model.as_deref())
+                    );
+                    Ok(())
+                })
             }),
         // `apply` answers with the panel it wrote to. The CLI's report is its exit
         // status, and `monswitch list` is where the panel names are read, so the

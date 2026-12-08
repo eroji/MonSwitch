@@ -255,8 +255,8 @@ define_class!(
         }
     }
 
-    // SAFETY: `windowShouldClose:` and `windowShouldMiniaturize:` have the
-    // signatures the protocol declares, and both are optional ones.
+    // SAFETY: `windowShouldClose:` has the signature the protocol declares, and
+    // it is an optional one.
     unsafe impl NSWindowDelegate for App {
         /// The red button is the window's way out, so it is: it asks, and a yes
         /// ends the process. Answering `false` keeps the window for the Cancel
@@ -264,6 +264,13 @@ define_class!(
         /// a `Retained` to. Nothing here merely hides: macOS puts no Close button
         /// on a window like this one, and a red button that only hides a window the
         /// user cannot reopen from the Dock is the button that does nothing.
+        ///
+        /// There is no `windowShouldMiniaturize:` next to this, and none to
+        /// write: `NSWindowDelegate` has no "should" variant of minimising at all
+        /// (only `windowWillMiniaturize:` and friends, every one of them too late
+        /// to say no), so a method by that name is simply never called. The
+        /// yellow button is intercepted where AppKit actually asks, in
+        /// [`HiddenWindow`]`'s` `miniaturize:` override.
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _window: &NSWindow) -> bool {
             // No early `return`: the macro converts the trailing expression to
@@ -275,25 +282,6 @@ define_class!(
             } else {
                 false
             }
-        }
-
-        /// The yellow button hides the window instead of minimising it. This is
-        /// an accessory app: it has no Dock tile, so a real minimisation would
-        /// park the window on a Dock that is not there and leave it unreachable
-        /// except through the menu bar item. `orderOut:` followed by a `false`
-        /// is the honest equivalent of the Windows build's minimise-to-tray,
-        /// and the menu's Settings… brings the window straight back - the same
-        /// round trip, with the hide named after what it actually is. The
-        /// `false` is what stops AppKit starting its own minimise once the
-        /// window is already off screen.
-        #[unsafe(method(windowShouldMiniaturize:))]
-        fn window_should_miniaturize(&self, window: &NSWindow) -> bool {
-            // `orderOut:` takes a nil sender here: nothing is being sent back,
-            // the window is just being taken out of the screen order.
-            window.orderOut(None);
-            // No early `return`: the macro converts the trailing expression to
-            // AppKit's `BOOL`, like the close above.
-            false
         }
     }
 
@@ -428,6 +416,55 @@ define_class!(
         #[unsafe(method(showRequested:))]
         fn show_requested(&self, _notification: &NSNotification) {
             self.show_window();
+        }
+    }
+);
+
+// The settings window, with the yellow button rewired.
+//
+// AppKit gives no delegate hook for "the user is about to minimise this":
+// `NSWindowDelegate` has `windowWillMiniaturize:` and friends, all of them too
+// late to say no, and no "should" variant at all. The one place the press can
+// be refused is `NSWindow`'s own `miniaturize:`, so this subclass replaces that
+// method and nothing else.
+//
+// Why it has to be refused: this is an accessory app with no Dock tile, so a
+// real minimisation genies the window into a Dock that is not there and leaves
+// it unreachable by anything but the menu bar item. `orderOut:` is the honest
+// equivalent of the Windows build's minimise-to-tray, and Settings… in the menu
+// brings the window straight back - the same round trip, with the hide named
+// after what it actually is.
+//
+// Everything else about a window is untouched: same style mask, same delegate
+// for `windowShouldClose:`, same content view, same buttons.
+define_class!(
+    // SAFETY:
+    // - `NSWindow` is main-thread only and this subclass stays on that thread
+    //   with it.
+    // - No ivars, so the superclass's teardown has nothing of ours to depend on.
+    #[unsafe(super = NSWindow)]
+    #[thread_kind = MainThreadOnly]
+    // Prefixed like the app's and the capture field's: a bare "Window" would
+    // collide with anything else in the process that happens to use it.
+    #[name = "MonswitchWindow"]
+    struct HiddenWindow;
+
+    // SAFETY: `NSObjectProtocol` has no safety requirements.
+    unsafe impl NSObjectProtocol for HiddenWindow {}
+
+    impl HiddenWindow {
+        /// Take the window off screen and stop there. `miniaturize:` returns
+        /// `void`, so there is no answer to give AppKit, and the superclass's
+        /// implementation is deliberately not reached: that is the one that
+        /// starts the genie animation and parks the window in the Dock, which
+        /// is the thing this app cannot undo from an accessory process.
+        #[unsafe(method(miniaturize:))]
+        fn hide_instead_of_minimising(&self, _sender: Option<&AnyObject>) {
+            // `orderOut:` takes a nil sender: nothing is being sent back, the
+            // window is just being taken out of the screen order. No animation,
+            // no Dock entry, and `makeKeyAndOrderFront:` shows it again as it
+            // was, which is what the menu's Settings… does.
+            self.orderOut(None);
         }
     }
 );
@@ -892,19 +929,22 @@ impl App {
         // the rect is a placeholder until `fittingSize` decides the real one, and
         // leaving `Resizable` out of the mask is what stops the content being
         // dragged to a size this layout was not built for. `Miniaturizable` is in
-        // so the yellow button is live, and `windowShouldMiniaturize:` below is
-        // what turns the press into a hide; `Closable` is the window's way out:
+        // so the yellow button is live, and `HiddenWindow` above is what turns
+        // the press into a hide; `Closable` is the window's way out:
         // `windowShouldClose:` asks, then quits.
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(CONTENT_WIDTH, 200.0)),
-                NSWindowStyleMask::Titled
-                    | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::Miniaturizable,
-                NSBackingStoreType::Buffered,
-                false,
-            )
+        let window: Retained<HiddenWindow> = unsafe {
+            let this = HiddenWindow::alloc(mtm).set_ivars(());
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(CONTENT_WIDTH, 200.0));
+            let mask = NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable;
+            msg_send![
+                super(this),
+                initWithContentRect: frame,
+                styleMask: mask,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
         };
         // SAFETY: required for any window not owned by a window controller: without
         // it, a close AppKit gets to before `terminate:` releases the storage this
@@ -914,7 +954,7 @@ impl App {
         // window sized to its rows and not resizable there is nothing to zoom
         // to. Minimise stays visible and enabled - the yellow button is what
         // the user reaches for to get the window off screen - and
-        // `windowShouldMiniaturize:` gives it the behaviour an accessory app
+        // `HiddenWindow::miniaturize:` gives it the behaviour an accessory app
         // can actually honour. The call is main-thread only, like everything
         // AppKit here, and this window was just made on this one.
         if let Some(button) = window.standardWindowButton(NSWindowButton::ZoomButton) {
@@ -963,7 +1003,9 @@ impl App {
         menu.addItem(&menu_item(mtm, "Quit", "", sel!(quitMonswitch:), self));
         item.setMenu(Some(&menu));
 
-        let _ = ivars.window.set(window);
+        // `into_super`: the window is an `NSWindow` as far as everything else in
+        // this file is concerned; the subclass exists for one method.
+        let _ = ivars.window.set(window.into_super());
         let _ = ivars.status_item.set(item);
         let _ = ivars.monitors.set(monitors);
         let _ = ivars.current.set(current);

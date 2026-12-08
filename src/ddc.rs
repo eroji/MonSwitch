@@ -5,6 +5,11 @@
 //! one place. Nothing in this module waits for `delay_ms`: a "Switch now" button
 //! has to switch now, so the grace period belongs to the hotkey worker that
 //! presses the button on the user's behalf.
+//!
+//! One thread talks to a panel at a time, process-wide: every entry point that
+//! touches hardware runs inside [`with_ddc`], because the settings window fires
+//! two reads at the desk the moment it opens and a panel asked two interleaved
+//! questions answers neither with nothing.
 
 use crate::log;
 use anyhow::{Context, Result, anyhow, bail};
@@ -12,6 +17,7 @@ use ddc_hi::{Ddc, Display};
 use monswitch::caps;
 use monswitch::config::{self, Config};
 use std::{
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -23,6 +29,54 @@ pub const INPUT_SELECT: u8 = 0x60;
 /// they are still processing the previous one, which is how a pre_write that
 /// works on its own ends up ignored.
 const WRITE_GAP: Duration = Duration::from_millis(50);
+
+/// One lock for every DDC/CI transaction in this process. See [`with_ddc`].
+static DDC: Mutex<()> = Mutex::new(());
+
+/// Run `f` with the process-wide hardware lock held, so only one thing at a
+/// time is ever talking to a panel.
+///
+/// The evidence this is for: the same panel that answers `monswitch caps` with
+/// its full string on the third attempt answered the settings window with
+/// nothing at all - no input list, and no current input either, which is a
+/// single register read the CLI gets right every time. The difference between
+/// the two paths is not the panel, it is what the process was doing at the
+/// time: the window fires two jobs the moment it opens (`ddc::list_displays`
+/// for the popup and `ddc::read_targets` for the input fields), each one
+/// enumerating the desk and then reading the *same* panel's capability string
+/// on its own thread, while the CLI does exactly one thing and then exits. Two
+/// interleaved transactions on one `IOAVService` is how a reply comes back
+/// short or checksummed wrong, and a handle that was half-way through a
+/// 1.1 kB read when someone else started their own is not a handle the second
+/// reader can trust either.
+///
+/// So hardware access is serialised here rather than in the callers, where it
+/// would have to be remembered twice (both settings windows) and got wrong
+/// once. The public entries that touch a panel take it: [`list_displays`],
+/// [`read_targets`], [`resolve`], [`apply`], [`apply_resolved`] and
+/// [`caps_report`]; `main.rs`'s `set` command wraps itself. What stays unlocked
+/// is everything those call internally - [`find_monitor`], [`choose`],
+/// [`read_panel`], [`write`] - because the lock is not reentrant and
+/// [`probe_panels`] runs one probe per *different* panel from worker threads
+/// while the caller above it holds the lock: those threads are the intended
+/// concurrency, and taking the lock per probe would both deadlock on the
+/// parent and put the sleeping-panel timeouts back in series.
+///
+/// A poisoned lock means a probe panicked while holding it. The panic is
+/// already reported by [`probe_panels`]' join, the state behind it is a `Mutex<()>`
+/// with no state to be inconsistent, so recovering and carrying on is the right
+/// answer - the alternative is a settings window that cannot read the monitors
+/// again until the app is restarted.
+///
+/// ponytail: one lock for the whole desk, so a hotkey pressed while a window is
+/// listing a sleeping panel waits for that listing (up to three transport
+/// timeouts on a dead one). A write of an already-resolved panel is the cheap
+/// case and queues behind nothing but the read in flight. Per-panel locks, or a
+/// write path that jumps the queue, is the upgrade if a press ever visibly lags.
+pub fn with_ddc<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = DDC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    f()
+}
 
 /// How long a saved `monitor =` pattern has to be.
 ///
@@ -168,6 +222,11 @@ where
 /// timeouts before the same `None` a single attempt would have returned, and it
 /// pays that in its own [`probe_panels`] worker, so one bad panel cannot make the
 /// others wait.
+///
+/// Unlocked on purpose: [`probe_panels`] runs this once per panel from worker
+/// threads while the entry point above holds [`with_ddc`]'s lock, so a lock here
+/// would deadlock the caller against itself. Callers outside this module hold the
+/// lock themselves (or are the one-shot CLI, where nothing else is running).
 pub fn read_panel(display: &mut Display) -> Option<Panel> {
     // The last transport error, kept only for the log line after the third
     // failure: three complaints about one read is three lines too many.
@@ -285,6 +344,11 @@ fn haystacks(d: &Display, panel: Option<&Panel>) -> Vec<String> {
 /// empty one when it was picked without reading (steps 1 and 2), so a caller that
 /// wants the name or the input list asks with [`read_panel`] and pays for the one
 /// transaction that the choice did not need.
+///
+/// Unlocked: it is the internal half of every entry point above, all of which hold
+/// [`with_ddc`]'s lock for the whole pick-and-use, and the one outside caller
+/// (`main.rs`'s `set`) wraps itself. Calling it without the lock means a second
+/// thread may be mid-transaction on the same panel.
 pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
     let mut displays = Display::enumerate();
     if displays.is_empty() {
@@ -457,7 +521,18 @@ pub struct Resolved {
 /// the desk size it was an index into, and the two strings a later switch by
 /// that position needs. This is the DDC-asking half of a switch; do it once
 /// and reuse the result through [`apply_resolved`].
+///
+/// Holds [`with_ddc`]'s lock across the whole decision: the probing that picks a
+/// panel is a capability read per candidate, and a second thread asking the same
+/// desk its own questions at the same time is what makes those reads come back
+/// broken rather than slow.
 pub fn resolve(pattern: Option<&str>) -> Result<Resolved> {
+    with_ddc(move || resolve_unlocked(pattern))
+}
+
+/// [`resolve`]'s decision with no lock of its own, for [`apply`], which takes it
+/// once for the resolve and the write together.
+fn resolve_unlocked(pattern: Option<&str>) -> Result<Resolved> {
     decide_pair(pattern).map(|(_, r)| r)
 }
 
@@ -538,6 +613,13 @@ fn ambiguous(
     )
 }
 
+/// Every connected monitor, for a combo box. Holds [`with_ddc`]'s lock for the
+/// whole listing, so a second reader of the same desk waits its turn instead of
+/// interleaving transactions with this one.
+pub fn list_displays() -> Result<Vec<DisplayEntry>> {
+    with_ddc(list_displays_unlocked)
+}
+
 /// Every connected monitor, for a combo box.
 ///
 /// Reads every panel's capability string, which is where the only name a Windows
@@ -548,7 +630,7 @@ fn ambiguous(
 /// empty for its timeout and then hand over to the next sleeper's; both settings
 /// windows still run this on a worker thread rather than in the window procedure,
 /// because the caller cannot pump window messages while it waits either way.
-pub fn list_displays() -> Result<Vec<DisplayEntry>> {
+fn list_displays_unlocked() -> Result<Vec<DisplayEntry>> {
     let displays = Display::enumerate();
     if displays.is_empty() {
         bail!("no DDC/CI-capable monitors found (is DDC/CI enabled in the monitor's OSD?)");
@@ -715,6 +797,13 @@ fn shortest_unique(name: &str, others: &[String]) -> Option<String> {
     None
 }
 
+/// Read the current input and the declared input list from one monitor. Holds
+/// [`with_ddc`]'s lock across the pick and both reads, so the window's other job
+/// cannot start its own transactions on that panel in between.
+pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
+    with_ddc(move || read_targets_unlocked(monitor))
+}
+
 /// Read the current input and the declared input list from one monitor.
 ///
 /// Both reads are soft where silence is a real answer: a panel with no Input
@@ -729,9 +818,17 @@ fn shortest_unique(name: &str, others: &[String]) -> Option<String> {
 /// for it by blanking the current value as well as the list. What stays an error
 /// is never reaching the panel at all: enumeration or the pick failing means
 /// there is no monitor to say anything about, and the window has to say that.
-pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
+fn read_targets_unlocked(monitor: Option<&str>) -> Result<Targets> {
     let (mut mon, panel) = find_monitor(monitor)?;
 
+    // The order of the two reads below is not interchangeable: this one is a
+    // single register round trip and the value the window cannot render without,
+    // and the list behind it is a 1.1 kB read that this panel is known to fail
+    // twice before answering (see [`read_panel`]). Asking for the big flaky one
+    // first is how a half-read reply leaves the handle in no state to answer the
+    // small one, which is what put `-` in the Current input field while the same
+    // panel answered `monswitch set` all day. So: input select now, capability
+    // string after, whatever the list ends up saying.
     let current = match mon.handle.get_vcp_feature(INPUT_SELECT) {
         Ok(v) => Some(v.value()),
         Err(e) => {
@@ -765,6 +862,14 @@ pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     Ok(Targets { current, values })
 }
 
+/// Write what the config asks for, to the panel a [`resolve`] picked. Holds
+/// [`with_ddc`]'s lock from the enumeration through the last write, which is the
+/// window's "Switch now" and the hotkey's press lined up behind each other rather
+/// than writing to a panel some other thread is mid-read on.
+pub fn apply_resolved(cfg: &Config, r: &mut Resolved) -> Result<String> {
+    with_ddc(move || apply_resolved_unlocked(cfg, r))
+}
+
 /// Write what the config asks for, to the panel a [`resolve`] picked: the
 /// pre-writes in order, then Input Select.
 ///
@@ -784,7 +889,7 @@ pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
 ///
 /// Assumes the caller already waited `delay_ms` if it wanted to. The `Ok`
 /// value and the failure of a write are [`apply`]'s.
-pub fn apply_resolved(cfg: &Config, r: &mut Resolved) -> Result<String> {
+fn apply_resolved_unlocked(cfg: &Config, r: &mut Resolved) -> Result<String> {
     let mut displays = Display::enumerate();
     if displays.len() != r.panels {
         // The desk changed under the cache: decide again, against the very
@@ -840,11 +945,23 @@ fn write(mon: &mut Display, cfg: &Config) -> Result<()> {
 /// what makes that line worth reading on Windows, and it is already in hand because
 /// picking the panel by probing read it.
 pub fn apply(cfg: &Config) -> Result<String> {
-    let mut r = resolve(cfg.monitor.as_deref())?;
-    apply_resolved(cfg, &mut r)
+    // One lock for the resolve and the write together. Calling the locked
+    // [`resolve`] and [`apply_resolved`] from here would be twice the waiting and
+    // one deadlock (the lock is not reentrant), and it would let another reader
+    // of the same panel in between the decision and the write.
+    with_ddc(move || {
+        let mut r = resolve_unlocked(cfg.monitor.as_deref())?;
+        apply_resolved_unlocked(cfg, &mut r)
+    })
 }
 
-/// Dump each panel's capability string, with retries and timings.
+/// Dump each panel's capability string, with retries and timings. Holds
+/// [`with_ddc`]'s lock for the whole report.
+pub fn caps_report() -> Result<()> {
+    with_ddc(caps_report_unlocked)
+}
+
+/// A capability string per panel, with retries and timings.
 /// Diagnostic only: the settings windows never call this.
 ///
 /// The symptom this answers: on macOS the capability read can block for the full
@@ -864,7 +981,7 @@ pub fn apply(cfg: &Config) -> Result<String> {
 /// operator waits on the panel either way, not on the printing. An error on all
 /// three attempts is the panel's answer, not the command's failure: the line says
 /// so and the next panel is asked too.
-pub fn caps_report() -> Result<()> {
+fn caps_report_unlocked() -> Result<()> {
     let mut displays = Display::enumerate();
     if displays.is_empty() {
         println!("No DDC/CI-capable monitors found.");
