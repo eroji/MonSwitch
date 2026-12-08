@@ -8,6 +8,7 @@ use std::{
     fs::{self, File},
     io::Write,
     path::PathBuf,
+    sync::OnceLock,
 };
 
 const TEMPLATE: &str = r#"# monswitch config
@@ -26,9 +27,10 @@ target_input = 0x00
 # only one DDC-capable monitor is found, that monitor is used.
 monitor = "PG32UCWM"
 
-# Wait this long after the hotkey is released before switching, so the
-# keys are fully up before the keyboard moves to the other computer.
-delay_ms = 150
+# Wait this long after the hotkey is released before switching. Keep it at
+# 0 - an instant switch is what almost every keyboard wants - and raise it
+# (about 150) only if the keyboard does not follow the switch.
+delay_ms = 0
 
 # Optional extra VCP writes sent BEFORE the input change, e.g. a vendor code
 # that moves the monitor's USB/KVM upstream if it doesn't follow the input.
@@ -71,9 +73,10 @@ pub struct VcpWrite {
     pub value: u16,
 }
 
-/// The delay the shipped template asks for.
+/// The delay the shipped template asks for: none, matching
+/// [`Config::default`]. A file that needs the grace period says so by hand.
 fn default_delay() -> u64 {
-    150
+    0
 }
 
 impl Default for Config {
@@ -121,11 +124,67 @@ pub fn load_status() -> LoadStatus {
     }
 }
 
-/// Where per-user config lives: `<platform config dir>/monswitch`.
+/// Where per-user config lives: `<platform config dir>/monswitch`, resolved
+/// once per process and falling back when that path cannot be written (a Mac
+/// whose `~/Library/Application Support` refuses the app, for instance):
+/// first `~/.config/monswitch`, then the temp dir as a last resort. The
+/// chosen path is visible through [`config_path`], names itself in every
+/// error message, and is what `monswitch config` prints.
 pub fn config_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("monswitch")
+    static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
+    RESOLVED.get_or_init(choose_config_dir).clone()
+}
+
+/// The candidates, in order, and the first one that proves it can take a
+/// file. No logging from here: this module has no logger, and the resolved
+/// path is already in every message that names one.
+fn choose_config_dir() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(base) = dirs::config_dir() {
+        candidates.push(base.join("monswitch"));
+    }
+    // `dirs::home_dir`, not the deprecated `std::env::home_dir`: same answer,
+    // without the warning.
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".config").join("monswitch"));
+    }
+    candidates.push(std::env::temp_dir().join("monswitch"));
+    first_writable(candidates)
+}
+
+/// The first candidate that can be created and proven to take a file. When
+/// none can, the last is returned anyway: a caller has to have a path to
+/// name in its error, and the temp one is the best guess at where the fix
+/// belongs.
+fn first_writable(candidates: Vec<PathBuf>) -> PathBuf {
+    for candidate in &candidates {
+        if is_writable(candidate) {
+            return candidate.clone();
+        }
+    }
+    candidates
+        .into_iter()
+        .next_back()
+        .expect("the candidate list always ends with the temp dir")
+}
+
+/// Create `dir` if needed, then prove a file lands in it. The probe is a
+/// `create_new` file deleted immediately, so a read-only or full directory
+/// fails here and the next candidate gets its turn. `create_new` rather than
+/// `create`: an existing file is somebody else's, not proof we can write.
+/// This runs once per process, inside the `OnceLock`, never on a hot path.
+fn is_writable(dir: &std::path::Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".monswitch-probe");
+    if File::create_new(&probe).is_err() {
+        return false;
+    }
+    // The file has done its job; a failed deletion (raced with a cleanup)
+    // does not undo the write that just proved the directory works.
+    let _ = fs::remove_file(&probe);
+    true
 }
 
 /// Full path of the config file. `MONSWITCH_CONFIG` overrides it wholesale,
@@ -433,5 +492,56 @@ mod tests {
         assert_eq!(parse_pre_writes("").unwrap(), vec![]);
         assert!(parse_pre_writes("0xE7").is_err());
         assert!(parse_pre_writes("0x1FF=0x01").is_err());
+    }
+
+    /// The fallback chain of [`first_writable`]: an unwritable candidate
+    /// gives way to the next, and when none is writable the last still comes
+    /// back so the caller has a path to name. Simulated with permission bits,
+    /// which only Unix has, and which root ignores - so the test skips under
+    /// root, where the read-only directory would pass the probe.
+    #[test]
+    #[cfg(unix)]
+    fn unwritable_dirs_fall_through_to_the_next_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        if matches!(uid.as_ref().map(String::as_str), Ok("0")) {
+            return; // root ignores the 0o500 bits below; nothing to fall from.
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Read-only first: the next candidate must be chosen, and created.
+        let good = tmp.path().join("good");
+        assert_eq!(first_writable(vec![locked.clone(), good.clone()]), good);
+        assert!(good.exists(), "the chosen directory was not created");
+        assert!(
+            !good.join(".monswitch-probe").exists(),
+            "the probe file was left behind"
+        );
+
+        // Nothing writable: the last candidate comes back anyway, unwritable,
+        // so a save failure still names a real place to look. The nested one
+        // cannot even be created: its parent refuses.
+        let nested = locked.join("nested");
+        assert_eq!(first_writable(vec![locked.clone(), nested.clone()]), nested);
+
+        // Back to a deletable mode so the temp dir tears down cleanly.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// `MONSWITCH_CONFIG` wins over every resolved candidate: the path it
+    /// names is what `config_path` reports, wherever it lives.
+    #[test]
+    fn env_override_wins_over_the_resolved_dir() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("somewhere-else.toml");
+        set_config_path(&path);
+        assert_eq!(config_path(), path);
     }
 }

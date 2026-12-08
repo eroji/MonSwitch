@@ -65,8 +65,6 @@ The window is the whole configuration; the config file is just where it is store
   hotkey is released while the field has focus, so pressing the old combo does not switch
   the monitor mid-capture. A combination another app already owns is refused, and the
   previous one keeps working.
-- **Advanced** — `delay_ms` and the `pre_writes` list, in the compact form
-  `0xE7=0x01, 0xE8=0x02` (empty for none).
 - **Save** writes the config file and re-registers the hotkey. **Reset** rewrites the
   shipped template after asking, which is the way out of a config file that no longer
   parses.
@@ -77,13 +75,15 @@ owns — open the window with the reason in the status line instead of exiting s
 ## Config
 
 The window writes this file for you; edit it by hand only for things the window does not
-show.
+show. `monswitch config` prints the file in use: when the normal per-user location refuses
+a write — macOS `Application Support` can, after a home directory restore — the app falls
+back to `~/.config/monswitch/config.toml`, and to the temp directory as a last resort.
 
 ```toml
 hotkey = "ctrl+alt+shift+KeyM"   # same physical keys on both machines
 target_input = 0x1B              # the OTHER machine's input value
 monitor = "PG32UCWM"
-delay_ms = 150
+delay_ms = 0                 # raise to ~150 only if the keys go to the wrong host
 
 # only needed if the keyboard/mouse don't follow the input change
 # [[pre_writes]]

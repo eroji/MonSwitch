@@ -1,6 +1,6 @@
 [package]
 name = "monswitch"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Global hotkey that switches a monitor's input over DDC/CI (Windows + macOS)"
 
@@ -43,7 +43,6 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAlert",
     "NSApplication",
     "NSBezierPath",
-    "NSBox",
     "NSButton",
     "NSButtonCell",
     # The "start at login" box reads and writes its tick through the cell's state

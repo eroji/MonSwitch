@@ -29,10 +29,10 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox, NSBoxType,
-    NSButton, NSColor, NSComboBox, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-    NSEventModifierFlags, NSFont, NSImage, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem,
-    NSPopUpButton, NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSTextFieldBezelStyle,
+    NSApplicationDelegate, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSButton, NSColor,
+    NSComboBox, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
+    NSFont, NSImage, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton,
+    NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSTextFieldBezelStyle,
     NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask,
 };
@@ -52,9 +52,6 @@ use std::sync::{Arc, Mutex};
 /// broken file is not wiped by a read finishing afterwards.
 const READING: &str = "reading the monitor\u{2019}s inputs\u{2026}";
 
-/// The widest grace period worth waiting for a keyboard to move hosts.
-const DELAY_MAX: u64 = 5000;
-
 /// Window title and menu bar tooltip.
 const APP_TITLE: &str = "monswitch";
 
@@ -73,8 +70,7 @@ const SHOW_NOTIFICATION: &str = "io.dotslash.monswitch.show-settings";
 const AGENT_LABEL: &str = "io.dotslash.monswitch";
 
 /// Width of everything wide in the window: the monitor popup, the target combo,
-/// the capture field, the
-/// Advanced box and the status label. Fixed rather than derived, because the
+/// the capture field and the status label. Fixed rather than derived, because the
 /// monitor names DDC/CI reports are as long as they like, and a window that
 /// changes width when the panel answers is a window whose buttons move.
 const CONTENT_WIDTH: f64 = 380.0;
@@ -90,15 +86,7 @@ const CAPTION_GAP: f64 = 8.0;
 /// A control that sits in a caption row: the row is what shares the window's
 /// width, so the control gets what is left of it after the caption.
 const CONTROL_WIDTH: f64 = CONTENT_WIDTH - CAPTION_WIDTH - CAPTION_GAP;
-const DELAY_WIDTH: f64 = 70.0;
-const PRE_WRITES_WIDTH: f64 = 180.0;
 const FIELD_SPACING: f64 = 8.0;
-
-/// The vertical space a titled `NSBox` keeps for its title band. AppKit does not
-/// report it, so it is measured rather than derived: too small and the fields
-/// touch the rule, too large and there is a gap under the word "Advanced".
-const BOX_TITLE_BAND: f64 = 18.0;
-const BOX_INSET: f64 = 10.0;
 
 /// Secondary text: the two hints and the status line.
 const SMALL_FONT: f64 = 11.0;
@@ -196,8 +184,6 @@ struct Ivars {
     /// without reading the item's own label back as text.
     target_values: RefCell<Vec<u16>>,
     capture: OnceCell<Retained<CaptureField>>,
-    delay: OnceCell<Retained<NSTextField>>,
-    pre_writes: OnceCell<Retained<NSTextField>>,
     /// Tick means "this binary has a LaunchAgent", which Save is what makes true.
     /// The Windows dialog's control of the same job is `IDC_AUTOSTART`, 1011.
     autostart: OnceCell<Retained<NSButton>>,
@@ -726,8 +712,6 @@ impl App {
             targets: OnceCell::new(),
             target_values: RefCell::new(Vec::new()),
             capture: OnceCell::new(),
-            delay: OnceCell::new(),
-            pre_writes: OnceCell::new(),
             autostart: OnceCell::new(),
             status: OnceCell::new(),
             show_at_launch: Cell::new(show_at_launch),
@@ -755,13 +739,8 @@ impl App {
         let targets = combo_box(mtm);
         let capture = CaptureField::new(mtm, self);
         capture.configure();
-        let delay = edit_field(mtm, DELAY_WIDTH, "0-5000");
-        let pre_writes = edit_field(mtm, PRE_WRITES_WIDTH, "e.g. 0xE7=0x01, 0xE8=0x02");
         let current = value_label(mtm);
         let status = wrapped_label(mtm, CONTENT_WIDTH);
-
-        let advanced = advanced_box(mtm, &delay, &pre_writes);
-        fixed_width(&advanced, CONTENT_WIDTH);
 
         let buttons = NSStackView::new(mtm);
         buttons.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
@@ -812,7 +791,7 @@ impl App {
             right: EDGE_INSET,
         });
         // The window's order, which is the Windows dialog's: pick the panel, see
-        // where it is now, pick where to go, set the key, then the details.
+        // where it is now, pick where to go, set the key.
         stack.addArrangedSubview(&labelled_row(mtm, "Monitor", &monitors));
         stack.addArrangedSubview(&labelled_row(mtm, "Current input", &current));
         stack.addArrangedSubview(&labelled_row(mtm, "Target input", &targets));
@@ -820,7 +799,6 @@ impl App {
         // No caption, but in the caption row all the same: the hint sits under the
         // field it is about, not under the field's name.
         stack.addArrangedSubview(&labelled_row(mtm, "", &hint));
-        stack.addArrangedSubview(&advanced);
         stack.addArrangedSubview(&switch_hint);
         stack.addArrangedSubview(&buttons);
         stack.addArrangedSubview(&autostart);
@@ -891,8 +869,6 @@ impl App {
         let _ = ivars.current.set(current);
         let _ = ivars.targets.set(targets);
         let _ = ivars.capture.set(capture);
-        let _ = ivars.delay.set(delay);
-        let _ = ivars.pre_writes.set(pre_writes);
         let _ = ivars.autostart.set(autostart);
         let _ = ivars.status.set(status);
 
@@ -936,7 +912,6 @@ impl App {
 
         {
             let mut state = ivars.state.borrow_mut();
-            self.fill_advanced(&mut state);
             self.fill_hotkey(&mut state);
             // Nothing is shown for the target yet: with no read in hand there is no
             // list to fill and no number this app can claim about the panel, so the
@@ -1128,48 +1103,25 @@ impl App {
         // failed, or a string with no `60(...)`, leaves the list empty rather than
         // filled with every MCCS input value: such a list is a claim about a monitor
         // this app failed to ask, and on macOS the read fails outright, so it would
-        // be 27 numbers offered for a panel with four real ones. The field is
+        // be 27 numbers offered for a panel with four real ones. The saved value is
+        // never appended as an extra item either - a number left over from an old
+        // experiment must not reappear as if the monitor offered it. The field is
         // editable and Save takes any number in it, so the value off the panel's own
         // OSD is still one keystroke away, and the placeholder spells out the form.
-        let mut values: Vec<u16> = state.targets.values.iter().map(|v| *v as u16).collect();
+        let values: Vec<u16> = state.targets.values.iter().map(|v| *v as u16).collect();
 
         let Some(combo) = self.ivars().targets.get() else {
             return;
         };
         // The items and the field's text go together: this clears the selection, and
-        // each branch below then sets the text anew - the saved value when there is
-        // no list, the chosen item when there is - so a number from the last read
-        // can never sit in the field unchosen.
+        // the match below then sets the text anew - the chosen item when the panel
+        // declares the saved value, the saved decimal when it does not - so a number
+        // from the last read can never sit in the field unchosen.
         combo.removeAllItems();
-        if values.is_empty() {
-            // The map has to be emptied with the list: Save resolves a selected index
-            // against it, and a stale entry would answer for an item that is gone.
-            *self.ivars().target_values.borrow_mut() = values;
-            // With no list the field is the only place the saved value can show, and
-            // on macOS the capability read always fails, so leaving it empty would
-            // hide a config that says 26 behind a placeholder and let Save act on a
-            // number the user never saw. The decimal goes in as the field's own text,
-            // which keeps the field editable and is exactly what Save parses back
-            // out of it. `0` stays blank: it means unset and Save refuses it.
-            let text = if target != 0 {
-                vesa::describe(target)
-            } else {
-                String::new()
-            };
-            combo.setStringValue(&ns_str(&text));
-            return;
-        }
-        // The saved value stays pickable even when the monitor does not list it,
-        // or opening the window would look like it had been changed. `0` is the
-        // exception and never an item: it means unset in the config and "no
-        // source" on some panels, so the field goes blank and Save refuses.
-        if target != 0 && !values.contains(&target) {
-            values.push(target);
-        }
-
         // The list and the value map are replaced together, and the map is stored
         // before the items are added: Save reads the selected index against it, so
-        // the two must never be a rebuild apart.
+        // the two must never be a rebuild apart, and a stale entry could never
+        // answer for an item that is gone.
         *self.ivars().target_values.borrow_mut() = values.clone();
         for value in &values {
             // SAFETY: `addItemWithObjectValue:` retains the string it is given and
@@ -1177,12 +1129,27 @@ impl App {
             // here on, so the temporary `NSString` can go at the end of this loop.
             unsafe { combo.addItemWithObjectValue(&ns_str(&vesa::describe(*value))) };
         }
-        // No action is sent by this either: `target_input` changes when Save reads
-        // the field, not when the list is rebuilt. Selecting also puts the item's
-        // text in the editable part, which is what the user sees as the current
-        // setting.
-        if let Some(index) = values.iter().position(|value| *value == target) {
-            combo.selectItemAtIndex(index as isize);
+        // No action is sent by any of this either: `target_input` changes when Save
+        // reads the field, not when the list is rebuilt.
+        match values.iter().position(|value| *value == target) {
+            // An item is selected only when the panel declares that value, and
+            // selecting also puts the item's text in the editable part, which is
+            // what the user sees as the current setting.
+            Some(index) => combo.selectItemAtIndex(index as isize),
+            // No item to select (no list, or a saved value the panel does not
+            // declare): the decimal goes in as the field's own text, which keeps
+            // the field editable and is exactly what Save parses back out of it.
+            // Otherwise a config that says 26 would hide behind a placeholder and
+            // Save would act on a number the user never saw. `0` stays blank: it
+            // means unset and Save refuses it.
+            None => {
+                let text = if target != 0 {
+                    vesa::describe(target)
+                } else {
+                    String::new()
+                };
+                combo.setStringValue(&ns_str(&text));
+            }
         }
     }
 
@@ -1195,17 +1162,6 @@ impl App {
         };
         if let Some(field) = self.ivars().capture.get() {
             field.setStringValue(&ns_str(&shown));
-        }
-    }
-
-    /// The two Advanced fields, straight from the config.
-    fn fill_advanced(&self, state: &mut State) {
-        if let Some(field) = self.ivars().delay.get() {
-            field.setStringValue(&ns_str(&state.cfg.delay_ms.to_string()));
-        }
-        if let Some(field) = self.ivars().pre_writes.get() {
-            let pre = config::format_pre_writes(&state.cfg.pre_writes);
-            field.setStringValue(&ns_str(&pre));
         }
     }
 
@@ -1260,8 +1216,9 @@ impl App {
     fn save(&self) {
         // Take the keyboard away first, for two reasons. `stringValue` is what the
         // control holds, not what is sitting in an open field editor, so a
-        // Return-to-Save with the delay half-edited would save the old number; and
-        // resigning ends a capture, which is what clicking Save does on Windows too.
+        // Return-to-Save with the target field half-edited would save the old
+        // number; and resigning ends a capture, which is what clicking Save does
+        // on Windows too.
         // It happens before `State` is borrowed because resigning re-enters this
         // object (`CaptureField::resign_first_responder`), and a borrow held across
         // it would be a re-entrant one.
@@ -1311,36 +1268,16 @@ impl App {
             self.fail(&mut state, "0 means unset: pick the input to switch to");
             return;
         }
-        let delay = match field_text(self.ivars().delay.get()).parse::<u64>() {
-            Ok(value) if value <= DELAY_MAX => value,
-            Ok(value) => {
-                self.fail(
-                    &mut state,
-                    format!("delay must be 0-{DELAY_MAX} ms, not {value}"),
-                );
-                return;
-            }
-            Err(_) => {
-                self.fail(&mut state, format!("delay must be 0-{DELAY_MAX} ms"));
-                return;
-            }
-        };
-        let pre_writes = match config::parse_pre_writes(&field_text(self.ivars().pre_writes.get()))
-        {
-            // The message names the token that did not parse.
-            Ok(writes) => writes,
-            Err(e) => {
-                self.fail(&mut state, format!("pre-writes: {e}"));
-                return;
-            }
-        };
 
         let next = Config {
             hotkey,
             target_input: target,
             monitor: state.cfg.monitor.clone(),
-            delay_ms: delay,
-            pre_writes,
+            // The window has no controls for these since the Advanced section
+            // went, so Save writes back exactly what the file had: a hand-set
+            // `delay_ms` or `[[pre_writes]]` survives every save.
+            delay_ms: state.cfg.delay_ms,
+            pre_writes: state.cfg.pre_writes.clone(),
         };
         let path = config::config_path();
         if let Err(e) = config::save(&next) {
@@ -1444,7 +1381,6 @@ impl App {
         state.saved_cfg = fresh.clone();
         state.capture = None;
         self.fill_hotkey(&mut state);
-        self.fill_advanced(&mut state);
         self.fill_monitors(&mut state);
         self.fill_targets(&mut state);
         // The template's combo is now the one the file names. If another app owns
@@ -1569,19 +1505,6 @@ fn popup(mtm: MainThreadMarker) -> Retained<NSPopUpButton> {
     popup
 }
 
-/// An editable, bezeled field of a fixed width, whose placeholder spells out the
-/// format the way the Windows dialog's hint text does.
-fn edit_field(mtm: MainThreadMarker, width: f64, placeholder: &str) -> Retained<NSTextField> {
-    let field = NSTextField::new(mtm);
-    field.setBezeled(true);
-    field.setEditable(true);
-    field.setSelectable(true);
-    field.setPlaceholderString(Some(&ns_str(placeholder)));
-    fixed_width(&field, width);
-    field.setTranslatesAutoresizingMaskIntoConstraints(false);
-    field
-}
-
 /// The label half of a row, in a fixed column so the controls after it line up.
 fn caption(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
     let label = NSTextField::labelWithString(&ns_str(text), mtm);
@@ -1652,40 +1575,6 @@ fn labelled_row(mtm: MainThreadMarker, text: &str, control: &NSView) -> Retained
     row.addArrangedSubview(&caption(text, mtm));
     row.addArrangedSubview(control);
     row
-}
-
-/// The Advanced box: the delay and the pre-write list, each on its own labelled
-/// row, inside the titled rule the Windows dialog draws with its group box.
-fn advanced_box(
-    mtm: MainThreadMarker,
-    delay: &NSTextField,
-    pre_writes: &NSTextField,
-) -> Retained<NSBox> {
-    let group = NSBox::new(mtm);
-    group.setTranslatesAutoresizingMaskIntoConstraints(false);
-    group.setTitle(&ns_str("Advanced"));
-    group.setBoxType(NSBoxType::Primary);
-
-    let inner = NSStackView::new(mtm);
-    inner.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
-    inner.setSpacing(FIELD_SPACING);
-    inner.setAlignment(NSLayoutAttribute::Leading);
-    // The box hands its content view a frame, so the padding that keeps the rows
-    // off the rule is the stack's own edge insets.
-    inner.setEdgeInsets(NSEdgeInsets {
-        top: 0.0,
-        left: BOX_INSET,
-        bottom: BOX_INSET,
-        right: BOX_INSET,
-    });
-    inner.addArrangedSubview(&labelled_row(mtm, "Delay (ms)", delay));
-    inner.addArrangedSubview(&labelled_row(mtm, "Pre-writes", pre_writes));
-    group.setContentView(Some(&inner));
-    // A box has no intrinsic size, so it is told what its content needs plus the
-    // title band AppKit reserves but does not report.
-    let height = inner.fittingSize().height + BOX_TITLE_BAND;
-    group.addConstraint(&group.heightAnchor().constraintEqualToConstant(height));
-    group
 }
 
 /// A push button wired to `action` on the app delegate.
@@ -1768,13 +1657,6 @@ fn monitor_icon() -> Retained<NSImage> {
     image.unlockFocus();
     image.setTemplate(true);
     image
-}
-
-/// The text of one of the two Advanced fields. A field that is not there yet has
-/// not been filled either, so an empty string is the honest answer: it fails the
-/// same validation a bad value does.
-fn field_text(field: Option<&Retained<NSTextField>>) -> String {
-    field.map_or_else(String::new, |field| field.stringValue().to_string())
 }
 
 /// `&str` as an owning `NSString`. Every control here is built from Rust text of

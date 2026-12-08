@@ -84,8 +84,6 @@ const IDC_MONITOR: c_int = 1001;
 const IDC_CURRENT: c_int = 1002;
 const IDC_TARGET: c_int = 1003;
 const IDC_HOTKEY: c_int = 1004;
-const IDC_DELAY: c_int = 1005;
-const IDC_PREWRITES: c_int = 1006;
 const IDC_SAVE: c_int = 1007;
 const IDC_RESET: c_int = 1008;
 const IDC_CLOSE: c_int = 1009;
@@ -140,9 +138,6 @@ const HOTKEY_SUBCLASS: usize = 1;
 /// while it is still this text, so the config error that opened the window on a
 /// broken file is not wiped by a read finishing afterwards.
 const READING: &str = "reading the monitor\u{2019}s inputs\u{2026}";
-
-/// The widest grace period worth waiting for a keyboard to move hosts.
-const DELAY_MAX: u64 = 5000;
 
 /// Window title, caption and tray tooltip. The second instance finds the running
 /// one by this text, so it is a contract with `FindWindowW` as much as a label.
@@ -234,7 +229,6 @@ impl App {
             HOTKEY_SUBCLASS,
             self as *mut App as usize,
         );
-        self.fill_advanced(dialog);
         self.fill_hotkey(dialog);
         // The target field's hint, for the case `fill_targets` cannot fill a list:
         // a panel whose capability string could not be read gets an empty field, and
@@ -355,34 +349,17 @@ impl App {
         // failed, or a string that declares no `60(...)`, leaves the list empty: a
         // list of every MCCS input is a claim about a monitor this app failed to
         // ask, and a wrong list on a dropdown is worse than an empty field. The
-        // field is editable and Save takes any number in it, so the value off the
-        // panel's own OSD is still one keystroke away, and the cue banner set in
-        // `init` spells out the form.
-        let mut items: Vec<u16> = self.targets.values.iter().map(|v| *v as u16).collect();
+        // saved value is never appended as an extra item either - a number left
+        // over from an old experiment must not reappear as if the monitor offered
+        // it. The field is editable and Save takes any number in it, so the value
+        // off the panel's own OSD is still one keystroke away, and the cue banner
+        // set in `init` spells out the form.
+        let items: Vec<u16> = self.targets.values.iter().map(|v| *v as u16).collect();
         // `CB_RESETCONTENT` clears the items and the field's text together, so a
         // panel that no longer declares inputs cannot leave last read's number in
         // the edit looking like something the user picked.
         SendDlgItemMessageW(dialog, IDC_TARGET, CB_RESETCONTENT, 0, 0);
-        if items.is_empty() {
-            // With no list the field is the only place the saved value can show,
-            // so it goes in as the field's own decimal text: a config that says
-            // 26 has to display 26, and that is exactly what Save parses back
-            // out of the field. `0` stays blank - it means unset and Save
-            // refuses it.
-            if target != 0 {
-                let text = wide(&vesa::describe(target));
-                SetDlgItemTextW(dialog, IDC_TARGET, text.as_ptr());
-            }
-            return;
-        }
-        // The saved value stays pickable even when the monitor does not list it,
-        // or opening the dialog would look like it had been changed. `0` is the
-        // exception and never an item: it means unset in the config and "no
-        // source" on some panels, so the field goes blank and Save refuses.
-        if target != 0 && !items.contains(&target) {
-            items.push(target);
-        }
-        for (idx, value) in items.iter().enumerate() {
+        for value in &items {
             let label = wide(&vesa::describe(*value));
             SendDlgItemMessageW(
                 dialog,
@@ -391,9 +368,20 @@ impl App {
                 0,
                 label.as_ptr() as LPARAM,
             );
-            if *value == target {
+        }
+        // An item is selected only when the panel declares that value. Otherwise
+        // the saved number shows as the edit's own decimal text - visible, and
+        // exactly what Save parses back out of the field. `0` stays blank: it
+        // means unset and Save refuses it.
+        match items.iter().position(|value| *value == target) {
+            Some(idx) => {
                 SendDlgItemMessageW(dialog, IDC_TARGET, CB_SETCURSEL, idx as WPARAM, 0);
             }
+            None if target != 0 => {
+                let text = wide(&vesa::describe(target));
+                SetDlgItemTextW(dialog, IDC_TARGET, text.as_ptr());
+            }
+            None => {}
         }
     }
 
@@ -406,14 +394,6 @@ impl App {
         };
         let shown = wide(&shown);
         SetDlgItemTextW(dialog, IDC_HOTKEY, shown.as_ptr());
-    }
-
-    /// The two Advanced fields, straight from the config.
-    unsafe fn fill_advanced(&mut self, dialog: HWND) {
-        let delay = wide(&self.cfg.delay_ms.to_string());
-        SetDlgItemTextW(dialog, IDC_DELAY, delay.as_ptr());
-        let pre = wide(&config::format_pre_writes(&self.cfg.pre_writes));
-        SetDlgItemTextW(dialog, IDC_PREWRITES, pre.as_ptr());
     }
 }
 
@@ -782,35 +762,16 @@ unsafe fn save(dialog: HWND, app: &mut App) {
             return;
         }
     };
-    let delay = match control_text(dialog, IDC_DELAY).parse::<u64>() {
-        Ok(value) if value <= DELAY_MAX => value,
-        Ok(value) => {
-            app.fail(
-                dialog,
-                format!("delay must be 0-{DELAY_MAX} ms, not {value}"),
-            );
-            return;
-        }
-        Err(_) => {
-            app.fail(dialog, format!("delay must be 0-{DELAY_MAX} ms"));
-            return;
-        }
-    };
-    let pre_writes = match config::parse_pre_writes(&control_text(dialog, IDC_PREWRITES)) {
-        // The message names the token that did not parse.
-        Ok(writes) => writes,
-        Err(e) => {
-            app.fail(dialog, format!("pre-writes: {e}"));
-            return;
-        }
-    };
 
     let next = Config {
         hotkey,
         target_input: target,
         monitor: app.cfg.monitor.clone(),
-        delay_ms: delay,
-        pre_writes,
+        // The dialog has no controls for these since the Advanced section went,
+        // so Save writes back exactly what the file had: a hand-set `delay_ms`
+        // or `[[pre_writes]]` survives every save from the window.
+        delay_ms: app.cfg.delay_ms,
+        pre_writes: app.cfg.pre_writes.clone(),
     };
     let path = config::config_path();
     if let Err(e) = config::save(&next) {
@@ -896,7 +857,6 @@ unsafe fn reset(dialog: HWND, app: &mut App) {
     app.saved_cfg = fresh.clone();
     app.capture = None;
     app.fill_hotkey(dialog);
-    app.fill_advanced(dialog);
     app.fill_monitors(dialog);
     app.fill_targets(dialog);
     // The template's combo is now the one the file names. If another app owns
@@ -1584,8 +1544,8 @@ unsafe fn app_of(dialog: HWND) -> *mut App {
     GetWindowLongPtrW(dialog, DWLP_USER) as *mut App
 }
 
-/// The text of an edit, or of a combo's edit half. 256 units is far past what a
-/// hex value, a delay or a pre-write list can hold.
+/// The text of an edit, or of a combo's edit half. 256 units is far past what
+/// an input number, typed decimal or hex, can hold.
 unsafe fn control_text(dialog: HWND, id: c_int) -> String {
     let mut buf = [0u16; 256];
     let len = GetDlgItemTextW(dialog, id, buf.as_mut_ptr() as PWSTR, buf.len() as i32) as usize;
