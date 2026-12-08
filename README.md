@@ -57,9 +57,10 @@ The window is the whole configuration; the config file is just where it is store
 - **Monitor** — only shown when more than one DDC-capable display is present. Picking one
   stores a short unique part of its model name.
 - **Current input** — read live from VCP 0x60. It is information, not a setting.
-- **Target input** — the inputs the monitor says it has, labelled
-  `0x0F DisplayPort-1`, `0x11 HDMI-1`, `0x12 HDMI-2`, `0x1A USB-C`. If the monitor does not
-  publish that list, the field is free text: type the value (hex or decimal).
+- **Target input** — the inputs the monitor says it has, as plain VCP numbers (`15`, `17`,
+  `18`, `26`). If the monitor does not publish that list, or the read is truncated, the field
+  is editable: type the number (decimal or `0x`) the OSD or ControlMyMonitor shows for the
+  port. `0` means unset and is never offered.
 - **Hotkey** — click the field and press the combination you want. Esc cancels. The old
   hotkey is released while the field has focus, so pressing the old combo does not switch
   the monitor mid-capture. A combination another app already owns is refused, and the
@@ -95,10 +96,18 @@ what SmartScreen reacts to. Allow it once, or sign the binary.
 
 ## Start at login
 
-- **Windows:** put a shortcut to `monswitch.exe` in `shell:startup`. It's a GUI-subsystem
-  binary, so no console window opens.
-- **macOS:** use a LaunchAgent in `~/Library/LaunchAgents/` with `RunAtLoad` and `KeepAlive`
-  pointing at `/Applications/Monswitch.app/Contents/MacOS/monswitch`. It runs without a Dock icon.
+Tick **Start with Windows** / **Start at login** in the window and Save. That is the whole
+setup: on Windows it writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\monswitch`
+with the quoted path of the running exe, on macOS it writes and enables
+`~/Library/LaunchAgents/io.dotslash.monswitch.plist`. Untick and Save to remove it.
+
+Both of those point at **where the executable is at the time you tick the box**, so keep it
+somewhere permanent first (`%LOCALAPPDATA%\Programs\monswitch\` on Windows,
+`/Applications/Monswitch.app` on macOS). Move the file afterwards and the entry points at
+nothing; retick it from the new location.
+
+Minimising the window (or closing it) leaves the app in the tray / menu bar. **Quit** in
+that menu is the only thing that stops it.
 
 ## Manual checklist
 
