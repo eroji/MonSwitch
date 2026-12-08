@@ -135,12 +135,12 @@ OSD. `MonSwitch caps` prints what the panel actually declares.
 ## First run
 
 With no config, the window opens with a dialog saying there is none, and Save refuses until a
-target input is chosen. The template it writes looks like this:
+target input is chosen. The template it writes, with the explanatory comments trimmed:
 
 ```toml
 hotkey = "ctrl+alt+shift+KeyM"   # same physical keys on both machines
-target_input = 0x1B              # the OTHER machine's input value
-monitor = "PG32UCWM"
+target_input = 0x00              # the OTHER machine's input value; 0 means unset
+monitor = "PG32UCWM"             # substring of the panel's name; optional
 delay_ms = 0                     # raise to ~150 only if the keys go to the wrong host
 
 # only needed if the keyboard/mouse don't follow the input change
