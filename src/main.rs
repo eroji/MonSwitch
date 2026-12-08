@@ -10,11 +10,10 @@
 use anyhow::{Context, Result, anyhow, bail};
 use ddc_hi::{Ddc, Display};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
-use serde::Deserialize;
+use monswitch::config::{self, Config};
 use std::{
     fs,
     io::Write,
-    path::PathBuf,
     str::FromStr,
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -25,72 +24,9 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 /// MCCS VCP code for "Input Select".
 const INPUT_SELECT: u8 = 0x60;
 
-const TEMPLATE: &str = r#"# monswitch config
-#
-# Key combo that switches the monitor away from THIS computer.
-# Modifiers: ctrl, alt (option on Mac), shift, super (Win / Cmd).
-# Keys use W3C names: KeyA..KeyZ, Digit0..Digit9, F1..F24, Backquote, ...
-hotkey = "ctrl+alt+shift+KeyM"
-
-# Input Select (VCP 0x60) value of the OTHER computer's input.
-# Find it with `monswitch list` while the other computer is on screen,
-# or use the number you already tested in ControlMyMonitor.
-target_input = 0x00
-
-# Substring matched against the monitor's name/ID. If nothing matches and
-# only one DDC-capable monitor is found, that monitor is used.
-monitor = "PG32UCWM"
-
-# Wait this long after the hotkey is released before switching, so the
-# keys are fully up before the keyboard moves to the other computer.
-delay_ms = 150
-
-# Optional extra VCP writes sent BEFORE the input change, e.g. a vendor code
-# that moves the monitor's USB/KVM upstream if it doesn't follow the input.
-# [[pre_writes]]
-# code = 0xE7
-# value = 0x01
-"#;
-
-#[derive(Deserialize, Debug, Clone)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    hotkey: String,
-    target_input: u16,
-    #[serde(default)]
-    monitor: Option<String>,
-    #[serde(default = "default_delay")]
-    delay_ms: u64,
-    #[serde(default)]
-    pre_writes: Vec<VcpWrite>,
-}
-
-#[derive(Deserialize, Debug, Clone)]
-#[serde(deny_unknown_fields)]
-struct VcpWrite {
-    code: u8,
-    value: u16,
-}
-
-fn default_delay() -> u64 {
-    150
-}
-
-fn config_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("monswitch")
-}
-
-fn config_path() -> PathBuf {
-    std::env::var_os("MONSWITCH_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| config_dir().join("config.toml"))
-}
-
 fn log(msg: &str) {
     println!("{msg}");
-    let dir = config_dir();
+    let dir = config::config_dir();
     let _ = fs::create_dir_all(&dir);
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
@@ -105,22 +41,36 @@ fn log(msg: &str) {
     }
 }
 
+/// The config, or the message the CLI prints when there is nothing usable yet.
+/// Reading and validating live in `monswitch::config`; writing the template on
+/// a first run is a CLI-only decision, so it stays here.
 fn load_config() -> Result<Config> {
-    let path = config_path();
-    if !path.exists() {
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(&path, TEMPLATE)?;
-        bail!(
-            "No config found. Wrote a template to {} — set target_input, then run again.",
-            path.display()
-        );
+    match config::load_status() {
+        config::LoadStatus::Missing(path) => {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(&path, config::template())
+                .with_context(|| format!("writing {}", path.display()))?;
+            bail!(
+                "No config found. Wrote a template to {} — set target_input, then run again.",
+                path.display()
+            );
+        }
+        // The serde message already names the unknown or bad key.
+        config::LoadStatus::Invalid(path, msg) => {
+            bail!("parsing {}: {msg}", path.display());
+        }
+        config::LoadStatus::Ok(cfg) => {
+            if cfg.target_input == 0 {
+                bail!(
+                    "target_input is 0 in {} — set it to the other computer's input value.",
+                    config::config_path().display()
+                );
+            }
+            Ok(cfg)
+        }
     }
-    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    if cfg.target_input == 0 {
-        bail!("target_input is 0 in {} — set it to the other computer's input value.", path.display());
-    }
-    Ok(cfg)
 }
 
 fn describe(d: &Display) -> String {
@@ -267,7 +217,7 @@ USAGE:
   monswitch config     print the config file path
 
 config: {}",
-        config_path().display()
+        config::config_path().display()
     );
 }
 
@@ -297,7 +247,7 @@ fn main() {
             }),
         Some("switch") => load_config().and_then(|c| switch(&c)),
         Some("config") => {
-            println!("{}", config_path().display());
+            println!("{}", config::config_path().display());
             Ok(())
         }
         Some(_) => {
