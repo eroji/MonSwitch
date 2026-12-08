@@ -1,6 +1,6 @@
 [package]
 name = "monswitch"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Global hotkey that switches a monitor's input over DDC/CI (Windows + macOS)"
 
