@@ -26,6 +26,14 @@
 //! that has gone to sleep, so no `ddc::` call ever runs on the main thread. A
 //! worker drops its result in a shared queue and a repeating timer moves it into
 //! the controls.
+//!
+//! The desk is read once. This window used to start two jobs when it opened, one
+//! for the monitor popup and one for the input fields, and each of them enumerated
+//! the desk and read every panel's capability string - two sweeps of the desk, in
+//! series behind the one hardware lock, before the first switch had landed, and a
+//! third when the hotkey's first press found its cache empty. `read_desk` is the
+//! single sweep that answers both controls, and the panel it picked goes straight
+//! to the hotkey.
 
 use crate::{ddc, hotkey, log, parse_num};
 use anyhow::{Result, anyhow};
@@ -151,8 +159,9 @@ unsafe extern "C" {
 enum JobResult {
     /// The current input and the declared input list of one monitor.
     Targets(Result<ddc::Targets, String>),
-    /// Every DDC/CI-capable monitor, for the monitor popup.
-    DisplayList(Result<Vec<ddc::DisplayEntry>, String>),
+    /// The one sweep of the desk: every monitor's line for the popup, and the
+    /// chosen monitor's readings with the panel position the hotkey caches.
+    Desk(Result<ddc::Desk, String>),
     /// "Switch now" wrote, or failed to write, the configured input. The `Ok`
     /// value is the panel the write landed on, in the same words `list` prints.
     Applied(Result<String, String>),
@@ -179,11 +188,23 @@ struct State {
     displays: Vec<ddc::DisplayEntry>,
     /// The last read of the monitor the popup names.
     targets: ddc::Targets,
+    /// The one sweep of the desk this process has done, once it has answered. The
+    /// controls are filled from here and from the job that brings it through the
+    /// same `apply_desk`, so a sweep that finished before the window had a popup to
+    /// fill is not a sweep the window pays for again.
+    desk: Option<ddc::Desk>,
+    /// Is that sweep in flight? Two at once is the mistake this change exists not
+    /// to make: the sweep the launch began and the one a window shown a moment later
+    /// would queue behind it, both reading every panel's capability string. A window
+    /// opened once the first has answered does read again - that is what showing it
+    /// is for, something was just plugged in - and its result replaces this.
+    desk_reading: bool,
     /// A combo the user captured and has not saved yet.
     capture: Option<KeyCombo>,
     /// Results waiting for the main thread. A queue rather than a one-slot cell
-    /// because the window opens two reads at once, and one slot would let the
-    /// second overwrite the first before anyone looked at either.
+    /// because a sweep and a target read legitimately overlap (another monitor
+    /// picked while a refresh is in flight), and one slot would let the second
+    /// overwrite the first before anyone looked at either.
     jobs: Arc<Mutex<Vec<JobResult>>>,
 }
 
@@ -343,8 +364,8 @@ define_class!(
         }
 
         /// Take everything the workers left behind and push it into the controls.
-        /// The whole queue goes at once, so two reads finishing together both
-        /// reach the screen instead of the next tick finding one.
+        /// The whole queue goes at once, so a sweep and a target read finishing
+        /// together both reach the screen instead of the next tick finding one.
         #[unsafe(method(drainJobs:))]
         fn drain_jobs(&self, _timer: &NSTimer) {
             // The temporary borrow ends with this statement, so the mutable one
@@ -366,9 +387,24 @@ define_class!(
                 let mut problem = None;
                 for job in taken {
                     match job {
-                        JobResult::DisplayList(Ok(displays)) => {
-                            state.displays = displays;
-                            self.fill_monitors(&mut state);
+                        JobResult::Desk(Ok(desk)) => {
+                            // The sweep is the app's now: a later window build can
+                            // fill itself from here, and `apply_desk` has already
+                            // seeded the hotkey from the panel it picked.
+                            state.desk_reading = false;
+                            self.apply_desk(&mut state, &desk);
+                            state.desk = Some(desk);
+                        }
+                        JobResult::Desk(Err(e)) => {
+                            // Not a desk that could not be chosen between - a desk
+                            // that was not read at all. The popup says so, and the
+                            // target combo goes back to the empty-but-editable state
+                            // it had, because there is no panel to have read
+                            // anything about.
+                            state.desk_reading = false;
+                            log(&format!("could not read the monitors: {e}"));
+                            self.mark_monitors(COULD_NOT_READ);
+                            self.fill_targets(&mut state);
                         }
                         JobResult::Targets(Ok(targets)) => {
                             state.targets = targets;
@@ -385,18 +421,14 @@ define_class!(
                                 target = vesa::describe(value),
                             ));
                         }
-                        // A failed monitor list says so in the popup it could
-                        // not fill and keeps the reason for the log: an alert
-                        // would interrupt a window that is only trying to show
-                        // itself, and would not say which of the two reads
-                        // broke. The failed input read keeps only the log half
-                        // - the target field stays the number the user reads
-                        // and edits, and `fill_targets` takes the in-flight
-                        // row back out of its list without touching the text.
-                        JobResult::DisplayList(Err(e)) => {
-                            log(&format!("could not read the monitors: {e}"));
-                            self.mark_monitors(COULD_NOT_READ);
-                        }
+                        // A failed read is not an alert: a window that is only
+                        // trying to show itself must not be interrupted, and an
+                        // alert cannot say which control the news belongs to. The
+                        // popup already carries the desk's failure above; the
+                        // failed input read keeps only the log half - the target
+                        // field stays the number the user reads and edits, and
+                        // `fill_targets` takes the in-flight row back out of its
+                        // list without touching the text.
                         JobResult::Targets(Err(e)) => {
                             log(&format!("could not read the monitor: {e}"));
                             self.fill_targets(&mut state);
@@ -1062,19 +1094,28 @@ impl App {
             // left empty on purpose for the same reason - its entries are what the
             // read is for.
             self.fill_targets(&mut state);
+            // The one sweep of the desk, started by every launch whether or not this
+            // one shows a window: a `--tray` start has to have the hotkey's cache
+            // seeded before the first press, and the popup and the input fields are
+            // filled from the same answer whenever it lands. A sweep that has already
+            // answered fills these controls instead of being asked again, and one
+            // still in flight is waited for - `read_desk` will not start a second.
+            match state.desk.take() {
+                Some(desk) => {
+                    self.apply_desk(&mut state, &desk);
+                    state.desk = Some(desk);
+                }
+                None => self.read_desk(&mut state),
+            }
         }
 
         // The window opens on a plain launch, and on a start whose config or hotkey
-        // needs the user; `run` has worked out which this is. Opening it reads the
-        // monitors, so the reads are started here only when the window stays shut -
-        // doing both would ask every panel the same question twice before the first
-        // answer could arrive.
+        // needs the user; `run` has worked out which this is. It is put on screen
+        // directly rather than through `show_window`, because the sweep started above
+        // is this launch's read: opening a window is not a reason to ask every panel
+        // the same questions twice before the first answer has arrived.
         if ivars.show_at_launch.get() {
-            self.show_window();
-        } else {
-            let mut state = ivars.state.borrow_mut();
-            self.read_monitors(&mut state);
-            self.read_targets(&mut state);
+            self.order_front();
         }
 
         // Why the key does not work yet, in an alert: there is no status label left
@@ -1174,7 +1215,7 @@ impl App {
     /// clicked straight away. An accessory app never becomes front on its own, so
     /// without the activation the window appears behind whatever the user was
     /// already looking at.
-    fn show_window(&self) {
+    fn order_front(&self) {
         let Some(window) = self.ivars().window.get() else {
             return;
         };
@@ -1184,12 +1225,55 @@ impl App {
         // runs on.
         #[allow(deprecated)]
         NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
-        // Reading again on show is the difference between a window that reflects
-        // the desk and one that remembers it: the usual reason to open it is that
-        // something was just plugged in or switched.
+    }
+
+    /// The menu bar item's Settings…, and a second launch's request to show
+    /// itself: bring the window up and read the desk again.
+    ///
+    /// Reading again on show is the difference between a window that reflects the
+    /// desk and one that remembers it: the usual reason to open it is that
+    /// something was just plugged in or switched. What it does not do is start a
+    /// second sweep while the launch one is still waiting on a panel - that read
+    /// answers this window too.
+    fn show_window(&self) {
+        self.order_front();
         let mut state = self.ivars().state.borrow_mut();
-        self.read_monitors(&mut state);
-        self.read_targets(&mut state);
+        self.read_desk(&mut state);
+    }
+
+    /// Push a finished sweep into everything it is for: the popup's items, the
+    /// target combo, and the hotkey's cached panel. The caller owns storing the
+    /// sweep itself, because it arrives by value and has to be kept.
+    ///
+    /// One path for both ways a desk arrives - out of the job queue, and out of
+    /// `State` when the window is built after the sweep answered - so the two
+    /// cannot leave the controls saying different things about the same reads. The
+    /// controls themselves may not exist yet: this runs from the drain timer too,
+    /// and `fill_monitors` and `fill_targets` answer for a window that is not built
+    /// by doing nothing, which is what keeps the sweep's other two uses (the
+    /// stored copy, and the hotkey's seed) correct.
+    fn apply_desk(&self, state: &mut State, desk: &ddc::Desk) {
+        state.displays = desk.entries.clone();
+        match &desk.chosen {
+            Ok(chosen) => {
+                state.targets = chosen.targets.clone();
+                // The press that follows writes to the panel this sweep found
+                // instead of reading the desk to work out which one that is. The
+                // handler still checks the pattern against the config it re-reads,
+                // so a panel picked since now costs its own sweep rather than a
+                // write to the wrong screen.
+                state.hotkeys.seed(chosen.resolved.clone());
+            }
+            // The desk refused to name a panel - more than one declares inputs, or
+            // more than one answers input select - and the sweep is still the
+            // answer the window needs: the popup it just filled is where the user
+            // picks the panel the refusal is asking for. The target combo keeps the
+            // empty-but-editable state it was built in, with no list and no claim
+            // about the current input, because nothing was chosen to read.
+            Err(e) => log(&format!("could not choose the monitor: {e}")),
+        }
+        self.fill_monitors(state);
+        self.fill_targets(state);
     }
 
     /// Fill the monitor popup, selecting the panel the config names.
@@ -1345,20 +1429,46 @@ impl App {
         }
     }
 
-    /// The monitor popup's items, off the main thread. The popup is the thing that
-    /// was waiting, so the popup is what says so.
-    fn read_monitors(&self, state: &mut State) {
+    /// The whole desk, off the main thread, in one sweep: the popup's items, the
+    /// chosen panel's current input and input list, and the panel position the
+    /// hotkey keeps.
+    ///
+    /// This is the single job that replaced two. The listing and the input read
+    /// each enumerated the desk and read every panel's capability string for
+    /// themselves, so the window waited through both sweeps, one behind the other
+    /// on the hardware lock; the hotkey then read the desk a third time when its
+    /// first press found its cache empty. One sweep, and its `Resolved` handed to
+    /// [`hotkey::HotkeyController::seed`], is what makes the window and the first
+    /// press cost nothing on top of the read that has to happen anyway.
+    ///
+    /// Both controls carry the wait, because both are answered by this one job. A
+    /// sweep already running is not started again: it is the same question, already
+    /// asked, and its answer fills these controls whenever it lands.
+    fn read_desk(&self, state: &mut State) {
+        if state.desk_reading {
+            return;
+        }
+        state.desk_reading = true;
         self.mark_monitors(READING);
-        self.spawn_job(state, || {
-            JobResult::DisplayList(ddc::list_displays().map_err(|e| format!("{e:#}")))
+        self.mark_targets(READING_INPUTS);
+        let pattern = state.cfg.monitor.clone();
+        self.spawn_job(state, move || {
+            JobResult::Desk(ddc::read_desk(pattern.as_deref()).map_err(|e| format!("{e:#}")))
         });
     }
 
     /// The selected monitor's current input and declared input list, likewise.
-    /// The status names the inputs because that read goes through the retried
-    /// capability read and is the slower of the two.
+    ///
+    /// The two refreshes that need nothing but a list - another monitor picked in
+    /// the popup, and the Reset that names a different panel - call this rather
+    /// than `read_desk`: the popup already holds every name the sweep found.
     fn read_targets(&self, state: &mut State) {
         self.mark_targets(READING_INPUTS);
+        // The stored sweep describes the panel the popup named before this choice,
+        // so it is no longer the answer to "what is the desk like": a later fill
+        // reads the desk again rather than showing this panel's list beside the
+        // other panel's readings.
+        state.desk = None;
         let pattern = state.cfg.monitor.clone();
         self.spawn_job(state, move || {
             JobResult::Targets(ddc::read_targets(pattern.as_deref()).map_err(|e| format!("{e:#}")))
@@ -1631,10 +1741,11 @@ impl App {
     /// Run `work` on its own thread and leave the result in the queue the drain
     /// timer reads.
     ///
-    /// A thread per request rather than a queue worker: two reads legitimately
-    /// overlap when the window opens, and a panel that has stopped answering must
-    /// not be able to stall the other one. The result is queued before the thread
-    /// exits, so the timer can never see a job whose payload is not there yet.
+    /// A thread per request rather than a queue worker: a sweep and a target read
+    /// legitimately overlap when another monitor is picked mid-refresh, and a panel
+    /// that has stopped answering must not be able to stall the other one. The
+    /// result is queued before the thread exits, so the timer can never see a job
+    /// whose payload is not there yet.
     fn spawn_job(&self, state: &State, work: impl FnOnce() -> JobResult + Send + 'static) {
         let jobs = Arc::clone(&state.jobs);
         std::thread::spawn(move || {
@@ -2088,6 +2199,10 @@ pub fn run(start_hidden: bool) -> Result<()> {
         saved_cfg,
         displays: Vec::new(),
         targets: ddc::Targets::default(),
+        // Nothing has been swept and nothing is sweeping: `build`, which the run
+        // loop calls first, is what starts the one sweep of this process.
+        desk: None,
+        desk_reading: false,
         capture: None,
         jobs: Arc::new(Mutex::new(Vec::new())),
     };

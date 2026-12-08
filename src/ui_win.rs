@@ -26,6 +26,14 @@
 //! worker drops its result in a shared queue and posts `WM_APP + 2`; the dialog
 //! procedure is the only reader of that queue, which is what keeps `App` itself
 //! free of locks and of `Send` bounds.
+//!
+//! The desk is read once. The dialog used to start two jobs the moment it opened,
+//! one for the monitor combo and one for the input fields, and each of them
+//! enumerated the desk and read every panel's capability string - twice over, in
+//! series behind the one hardware lock - before the first switch had landed.
+//! `read_desk` is the single sweep that answers both controls, and the panel it
+//! picked goes to the hotkey, whose first press used to read the desk a third
+//! time for itself.
 
 // Edition 2024 asks for an `unsafe { }` around every unsafe call. This module is
 // Win32 from end to end: the calls take window handles that outlive the frame and
@@ -163,8 +171,9 @@ const INSTANCE_MUTEX: &str = "Local\\monswitch";
 enum JobResult {
     /// The current input and the declared input list of one monitor.
     Targets(Result<ddc::Targets, String>),
-    /// Every DDC/CI-capable monitor, for the monitor combo.
-    DisplayList(Result<Vec<ddc::DisplayEntry>, String>),
+    /// The one sweep of the desk: every monitor's line for the combo, and the
+    /// chosen monitor's readings with the panel position the hotkey caches.
+    Desk(Result<ddc::Desk, String>),
     /// "Switch now" wrote, or failed to write, the configured input. The `Ok`
     /// value is the panel the write landed on, in the same words `list` prints.
     Applied(Result<String, String>),
@@ -190,18 +199,31 @@ struct App {
     displays: Vec<ddc::DisplayEntry>,
     /// The last read of the monitor the combo names.
     targets: ddc::Targets,
+    /// The one sweep of the desk this process has done, once it has answered.
+    /// The controls are filled from here, and from the job that brings it, through
+    /// the same `apply_desk` - so a sweep that finished while the window was closed
+    /// is not a sweep the window has to pay for again to fill itself.
+    desk: Option<ddc::Desk>,
+    /// Is that sweep in flight? Two at once is the mistake this whole change is
+    /// about not making: the sweep the login start began and the one a window shown
+    /// a second later would queue behind it, both reading every panel's capability
+    /// string. A window opened once the first has answered does read again - that
+    /// is what a show is for, something was just plugged in - and its result
+    /// replaces the stored one.
+    desk_reading: bool,
     /// A combo the user captured and has not saved yet.
     capture: Option<KeyCombo>,
     /// Results waiting for the UI thread. A queue rather than a one-slot cell
-    /// because the dialog opens two reads at once, and one slot would let the
-    /// second overwrite the first before anyone looked at either.
+    /// because a sweep and a target read legitimately overlap (picking another
+    /// monitor while a refresh is in flight), and one slot would let the second
+    /// overwrite the first before anyone looked at either.
     jobs: Arc<Mutex<Vec<JobResult>>>,
 }
 
 impl App {
     /// `WM_INITDIALOG`: take the capture field's keys, show what the config says,
-    /// then read the monitors. Both reads are jobs, so the dialog paints before
-    /// the first one answers.
+    /// then read the desk. The read is a job, so the dialog paints before it
+    /// answers.
     unsafe fn init(&mut self, dialog: HWND) {
         // The reference data is this box's address, which is how the subclass
         // reaches the hotkey controller without a global.
@@ -235,8 +257,55 @@ impl App {
         // it did not read anything. The monitor combo is left empty on purpose for the
         // same reason - its entries are what the read is for.
         self.fill_targets(dialog);
-        read_monitors(self, dialog);
-        read_targets(self, dialog);
+        // The one sweep of the desk, on this message and no earlier: the dialog is
+        // created at launch even on a `--tray` start (`run` only decides whether to
+        // show it), so this is where a login start's read begins, and the hotkey's
+        // cache is seeded from its answer whether or not the window is ever opened.
+        // A sweep that has already answered fills the controls instead of being
+        // asked twice, and one still in flight is waited for rather than doubled.
+        match self.desk.take() {
+            // A sweep that answered while the dialog was not there to show it:
+            // put it back and fill from it. `Desk` holds the refusal, which is not
+            // clonable, so it is moved out and in again rather than copied.
+            Some(desk) => {
+                self.apply_desk(dialog, &desk);
+                self.desk = Some(desk);
+            }
+            // Nothing in flight and nothing read: this start's sweep begins here.
+            None if !self.desk_reading => read_desk(self, dialog),
+            None => {}
+        }
+    }
+
+    /// Push a finished sweep into everything it is for: the combo's items, the
+    /// target control, and the hotkey's cached panel. The caller owns the storing
+    /// of the sweep itself, because it arrives by value and has to be kept.
+    ///
+    /// One path for both ways a desk arrives - straight out of the job queue, and
+    /// out of `App` when a dialog is built after the sweep answered - so the two
+    /// cannot leave the controls saying different things about the same reads.
+    unsafe fn apply_desk(&mut self, dialog: HWND, desk: &ddc::Desk) {
+        self.displays = desk.entries.clone();
+        match &desk.chosen {
+            Ok(chosen) => {
+                self.targets = chosen.targets.clone();
+                // The press that follows writes to the panel this sweep found,
+                // instead of reading the desk to work out which one that is. The
+                // handler still checks the pattern against the config, so a panel
+                // picked since the sweep costs its own read rather than a write to
+                // the wrong screen.
+                self.hotkeys.seed(chosen.resolved.clone());
+            }
+            // The desk refused to name a panel - more than one declares inputs, or
+            // more than one answers input select - and the sweep is still the
+            // answer the window needs: the combo it just filled is where the user
+            // picks the panel the refusal is asking for. The target control keeps
+            // the empty-but-editable state it was built in, with no list and no
+            // claim about the current input, because nothing was chosen to read.
+            Err(e) => log(&format!("could not choose the monitor: {e}")),
+        }
+        self.fill_monitors(dialog);
+        self.fill_targets(dialog);
     }
 
     /// Fill the monitor combo, selecting the panel the config names.
@@ -458,6 +527,10 @@ pub fn run(start_hidden: bool) -> Result<()> {
             ballooned: false,
             displays: Vec::new(),
             targets: ddc::Targets::default(),
+            // Nothing has been swept and nothing is sweeping: `WM_INITDIALOG`, sent
+            // by the creation below, is what starts the one sweep of this process.
+            desk: None,
+            desk_reading: false,
             capture: None,
             jobs: Arc::new(Mutex::new(Vec::new())),
         }));
@@ -588,13 +661,16 @@ unsafe extern "system" fn dialog_proc(
             show_settings(dialog);
             // Reading again on show is the difference between a dialog that
             // reflects the desk and one that remembers it: the usual reason to
-            // open it is that something was just plugged in or switched. The login
-            // entry is deliberately not re-read here: it is read once at
+            // open it is that something was just plugged in or switched. One
+            // sweep does that now, where it used to take two - and a show that
+            // lands while the launch sweep is still waiting on a panel is served
+            // by the sweep that is already running, because a second one would
+            // answer the same questions in the same order. The login entry is
+            // deliberately not re-read here: it is read once at
             // `WM_INITDIALOG`, and an unticked-but-unsaved box then survives a
             // hide/show like an unsaved edit does.
             if let Some(app) = app_mut(dialog) {
-                read_monitors(app, dialog);
-                read_targets(app, dialog);
+                read_desk(app, dialog);
             }
             TRUE as LRESULT
         }
@@ -724,7 +800,9 @@ unsafe fn command(dialog: HWND, wparam: WPARAM) -> LRESULT {
             // Esc puts the window away. The X is `WM_CLOSE` and quits; a key that
             // ended the process from inside a text field would be a trap.
             (IDCANCEL, _) => app_mut(dialog).and_then(|app| hide(app, dialog, false)),
-            // Another monitor is another input list, so it gets read again.
+            // Another monitor is another input list, so the two reads that fill
+            // that control are done again. The combo's items are not: the sweep
+            // that filled them named every panel here already.
             (IDC_MONITOR, CBN_SELCHANGE) => {
                 if let Some(app) = app_mut(dialog) {
                     let idx = SendDlgItemMessageW(dialog, IDC_MONITOR, CB_GETCURSEL, 0, 0);
@@ -933,8 +1011,8 @@ fn update_autostart(enable: bool) -> Result<()> {
 }
 
 /// Take everything the workers left behind and push it into the controls. The
-/// whole queue goes at once, so two reads finishing together both reach the
-/// screen instead of the second message finding nothing to do.
+/// whole queue goes at once, so a sweep and a target read finishing together both
+/// reach the screen instead of the second message finding nothing to do.
 ///
 /// Returns the switch failure, if one of the jobs was a switch that did not land:
 /// that is an answer to something the user asked for, and the window may not be
@@ -950,9 +1028,22 @@ unsafe fn job_done(app: &mut App, dialog: HWND) -> Option<String> {
     let mut problem = None;
     for job in taken {
         match job {
-            JobResult::DisplayList(Ok(displays)) => {
-                app.displays = displays;
-                app.fill_monitors(dialog);
+            JobResult::Desk(Ok(desk)) => {
+                // The sweep is the app's now: the next dialog fill can come from
+                // here, and the hotkey has been seeded from inside `apply_desk`.
+                app.desk_reading = false;
+                app.apply_desk(dialog, &desk);
+                app.desk = Some(desk);
+            }
+            JobResult::Desk(Err(e)) => {
+                // Not a desk that could not be chosen between - a desk that was
+                // not read at all. The combo says so, and the target control goes
+                // back to the empty-but-editable state it had, because there is no
+                // panel to have read anything about.
+                app.desk_reading = false;
+                log(&format!("could not read the monitors: {e}"));
+                mark_monitors(dialog, COULD_NOT_READ);
+                app.fill_targets(dialog);
             }
             JobResult::Targets(Ok(targets)) => {
                 app.targets = targets;
@@ -967,10 +1058,6 @@ unsafe fn job_done(app: &mut App, dialog: HWND) -> Option<String> {
                     "switched input to {target} on {panel}",
                     target = vesa::describe(value),
                 ));
-            }
-            JobResult::DisplayList(Err(e)) => {
-                log(&format!("could not read the monitors: {e}"));
-                mark_monitors(dialog, COULD_NOT_READ);
             }
             JobResult::Targets(Err(e)) => {
                 // The panel did not answer, not that it declared nothing: log it
@@ -1192,20 +1279,47 @@ unsafe fn switch_now(app: &mut App, dialog: HWND) -> Option<String> {
     None
 }
 
-/// The monitor combo's items, off the UI thread. The combo is the thing that was
-/// waiting, so the combo is what says so.
-unsafe fn read_monitors(app: &mut App, dialog: HWND) {
+/// The whole desk, off the UI thread, in one sweep: the combo's items, the chosen
+/// panel's current input and input list, and the panel position the hotkey keeps.
+///
+/// This is the single job that replaced two. The listing and the input read each
+/// enumerated the desk and read every panel's capability string for themselves, so
+/// the window waited through both sweeps, one behind the other on the hardware
+/// lock; the hotkey then read the desk a third time when its first press found its
+/// cache empty. One sweep, and its `Resolved` handed to
+/// [`hotkey::HotkeyController::seed`], is what makes the window and the first press
+/// cost nothing on top of the read that has to happen anyway.
+///
+/// Both controls carry the wait, because both are answered by this one job. A
+/// sweep already running is not started again: it is the same question, already
+/// asked, and its answer fills these controls whenever it lands.
+unsafe fn read_desk(app: &mut App, dialog: HWND) {
+    if app.desk_reading {
+        return;
+    }
+    app.desk_reading = true;
     mark_monitors(dialog, READING);
-    spawn_job(app, dialog, || {
-        JobResult::DisplayList(ddc::list_displays().map_err(|e| format!("{e:#}")))
+    mark_targets(dialog, READING_INPUTS);
+    let pattern = app.cfg.monitor.clone();
+    spawn_job(app, dialog, move || {
+        JobResult::Desk(ddc::read_desk(pattern.as_deref()).map_err(|e| format!("{e:#}")))
     });
 }
 
 /// The selected monitor's current input and declared input list. The status names
-/// the inputs because that read goes through the retried capability read and is
-/// the slower of the two.
+/// the inputs because that read goes through the retried capability read.
+///
+/// The two refreshes that are about one panel's list rather than about what is
+/// plugged in - another monitor picked in the combo, and the Reset that names a
+/// different panel - call this instead of `read_desk`: the combo's items are
+/// already the answer to "what is here", so there is nothing to list again.
 unsafe fn read_targets(app: &mut App, dialog: HWND) {
     mark_targets(dialog, READING_INPUTS);
+    // The stored sweep describes the panel the combo named before this choice, so
+    // it is no longer the answer to "what is the desk like": the next fill that
+    // wants both controls reads the desk again rather than showing this panel's
+    // list beside the other panel's readings.
+    app.desk = None;
     let pattern = app.cfg.monitor.clone();
     spawn_job(app, dialog, move || {
         JobResult::Targets(ddc::read_targets(pattern.as_deref()).map_err(|e| format!("{e:#}")))
@@ -1245,10 +1359,11 @@ unsafe fn mark_targets(dialog: HWND, text: &str) {
 
 /// Run `work` on its own thread and post [`WM_JOBS`] when it is done.
 ///
-/// A thread per request rather than a queue worker: two reads legitimately overlap
-/// when the dialog opens, and a panel that has stopped answering must not be able
-/// to stall the other one. The result is queued before the post, so the UI thread
-/// can never see a message whose payload is not there yet.
+/// A thread per request rather than a queue worker: a sweep and a target read
+/// legitimately overlap when another monitor is picked mid-refresh, and a panel
+/// that has stopped answering must not be able to stall the other one. The result
+/// is queued before the post, so the UI thread can never see a message whose
+/// payload is not there yet.
 fn spawn_job(app: &App, dialog: HWND, work: impl FnOnce() -> JobResult + Send + 'static) {
     let jobs = Arc::clone(&app.jobs);
     // `HWND` is a raw pointer, which Rust will not send across threads. The

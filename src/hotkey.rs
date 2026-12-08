@@ -45,7 +45,9 @@ struct Live {
     /// capability read per panel (a full timeout each when a panel is asleep)
     /// and a tray app switches dozens of times per session, so the desk is
     /// probed once and later presses switch by the cached index - see
-    /// [`ddc::resolve`] and [`ddc::apply_resolved`].
+    /// [`ddc::resolve`] and [`ddc::apply_resolved`]. A process that read the desk
+    /// for its own reasons at startup hands the answer in through
+    /// [`HotkeyController::seed`] instead of waiting for a press to pay for it.
     resolved: Mutex<Option<ddc::Resolved>>,
 }
 
@@ -111,8 +113,9 @@ impl HotkeyController {
                     // take the guard rather than kill the handler thread.
                     let mut cached = live.resolved.lock().unwrap_or_else(|e| e.into_inner());
                     if cached.as_ref().is_none_or(|r| r.pattern != cfg.monitor) {
-                        // First press of this run, or the user picked another
-                        // panel: ask the desk once, now.
+                        // Nothing was seeded (nothing has read the desk since this
+                        // process started), or the config names a panel other than
+                        // the one the seed was made for: ask the desk once, now.
                         *cached = match ddc::resolve(cfg.monitor.as_deref()) {
                             Ok(r) => Some(r),
                             Err(e) => {
@@ -152,6 +155,31 @@ impl HotkeyController {
             registered: None,
             live,
         })
+    }
+
+    /// Hand over a resolution the caller has already paid for.
+    ///
+    /// Both settings windows read the desk once at startup ([`ddc::read_desk`]),
+    /// and the record of which panel that picked is the same shape the press
+    /// handler caches. Seeding it is what takes the sweep out of the first press:
+    /// without a seed that press runs `ddc::resolve` - one capability read per
+    /// panel, a full timeout each when a panel is asleep - inside the handler,
+    /// before it has written anything, which is why only the first press used to
+    /// be the slow one.
+    ///
+    /// A seed is not trusted. The handler compares `Resolved::pattern` with the
+    /// `monitor` of the config it re-reads on this press (see the compare in
+    /// `new`), so a panel the user picked after the sweep - or a sweep that named
+    /// no panel because the desk refused to choose - re-resolves from the desk
+    /// rather than writing to a position this seed guessed.
+    pub fn seed(&self, resolved: ddc::Resolved) {
+        // A poisoned lock is a press that died mid-switch, the same case the
+        // handler takes the guard on rather than killing its own thread.
+        *self
+            .live
+            .resolved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(resolved);
     }
 
     /// Register `spec`, keeping whatever was working if the new combo is

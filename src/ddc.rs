@@ -7,9 +7,10 @@
 //! presses the button on the user's behalf.
 //!
 //! One thread talks to a panel at a time, process-wide: every entry point that
-//! touches hardware runs inside [`with_ddc`], because the settings window fires
-//! two reads at the desk the moment it opens and a panel asked two interleaved
-//! questions answers neither with nothing.
+//! touches hardware runs inside [`with_ddc`], because the desk read an app starts
+//! at launch and the write a hotkey press makes are two different threads asking
+//! one panel questions, and a panel asked two interleaved questions answers
+//! neither with nothing.
 
 use crate::log;
 use anyhow::{Context, Result, anyhow, bail};
@@ -41,22 +42,28 @@ static DDC: Mutex<()> = Mutex::new(());
 /// nothing at all - no input list, and no current input either, which is a
 /// single register read the CLI gets right every time. The difference between
 /// the two paths is not the panel, it is what the process was doing at the
-/// time: the window fires two jobs the moment it opens (`ddc::list_displays`
-/// for the popup and `ddc::read_targets` for the input fields), each one
-/// enumerating the desk and then reading the *same* panel's capability string
-/// on its own thread, while the CLI does exactly one thing and then exits. Two
-/// interleaved transactions on one `IOAVService` is how a reply comes back
-/// short or checksummed wrong, and a handle that was half-way through a
-/// 1.1 kB read when someone else started their own is not a handle the second
-/// reader can trust either.
+/// time: the window used to fire two jobs the moment it opened (one for the
+/// popup, one for the input fields), each one enumerating the desk and then
+/// reading the *same* panel's capability string on its own thread, while the
+/// CLI does exactly one thing and then exits. Two interleaved transactions on
+/// one `IOAVService` is how a reply comes back short or checksummed wrong, and
+/// a handle that was half-way through a 1.1 kB read when someone else started
+/// their own is not a handle the second reader can trust either.
+///
+/// One sweep per start ([`read_desk`]) removes the window's second read of every
+/// panel, and it does not remove the need for this lock: what is left is the
+/// sweep the app runs at launch on its own thread and the write a hotkey press
+/// makes on another, which is the same two threads asking one panel questions at
+/// once. The desk read and the press still line up behind each other here.
 ///
 /// So hardware access is serialised here rather than in the callers, where it
 /// would have to be remembered twice (both settings windows) and got wrong
-/// once. The public entries that touch a panel take it: [`list_displays`],
-/// [`read_targets`], [`resolve`], [`apply`], [`apply_resolved`] and
-/// [`caps_report`]; `main.rs`'s `set` command wraps itself. What stays unlocked
-/// is everything those call internally - [`find_monitor`], [`choose`],
-/// [`read_panel`], [`write`] - because the lock is not reentrant and
+/// once. The public entries that touch a panel take it: [`read_desk`],
+/// [`list_displays`], [`read_targets`], [`resolve`], [`apply`],
+/// [`apply_resolved`] and [`caps_report`]; `main.rs`'s `set` command wraps
+/// itself. What stays unlocked is everything those call internally -
+/// [`find_monitor`], [`choose`], [`decide`], [`read_panel`], [`write`] -
+/// because the lock is not reentrant and
 /// [`probe_panels`] runs one probe per *different* panel from worker threads
 /// while the caller above it holds the lock: those threads are the intended
 /// concurrency, and taking the lock per probe would both deadlock on the
@@ -112,7 +119,7 @@ pub struct DisplayEntry {
 }
 
 /// What the UI needs to fill its input controls for one monitor.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Targets {
     /// VCP 0x60 as it reads right now, `None` when the monitor will not say.
     pub current: Option<u16>,
@@ -120,6 +127,35 @@ pub struct Targets {
     /// none or the read failed, which leaves the UI's target control with no items
     /// rather than a list invented for it.
     pub values: Vec<u8>,
+}
+
+/// What one sweep of the desk left behind, in the two shapes the settings windows
+/// and the hotkey need. Built by [`read_desk`].
+///
+/// Deliberately not `Clone`: `chosen` holds a refusal, and an `anyhow::Error` is
+/// not clonable, so a window that wants a sweep it already has takes it out of
+/// its own state and puts it back rather than copying it.
+#[derive(Debug)]
+pub struct Desk {
+    /// One line per panel, for the monitor combo. Always present when the sweep
+    /// itself worked, even when `chosen` is a refusal: the refusal is what tells
+    /// the user to pick a panel in that very combo.
+    pub entries: Vec<DisplayEntry>,
+    /// The panel the config names (or the only unambiguous one), or the refusal.
+    pub chosen: Result<Chosen>,
+}
+
+/// The chosen panel, both ways the app uses it: what the UI shows for it, and the
+/// position a later switch writes to without asking the desk again.
+#[derive(Debug)]
+pub struct Chosen {
+    /// The panel's current input and its declared input list, for the target
+    /// control. The same two reads [`read_targets`] answers with, from this sweep.
+    pub targets: Targets,
+    /// The panel's position, desk size, pattern and name: what
+    /// [`apply_resolved`] writes to and what the hotkey compares against the
+    /// config on every press, so a seed for another panel is re-resolved.
+    pub resolved: Resolved,
 }
 
 /// What a panel says about itself in the capability string it sends back.
@@ -372,6 +408,13 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
 /// winner's position, and so the DDC it does is all [`probe_panels`]-
 /// concurrent: on a desk with a sleeping panel the wait is one timeout, not
 /// one per panel.
+///
+/// The two choices that cost nothing come first and are kept here rather than in
+/// [`decide`]: a pattern the backend can answer without asking the panel, and a
+/// desk with one panel. Both are the whole decision on a named macOS panel, so
+/// [`resolve`] and [`apply`] read no capability string at all for them;
+/// [`read_desk_unlocked`] is where a sweep has already been paid for, and so can
+/// afford to run [`decide`] on what it read.
 fn choose(pattern: Option<&str>, displays: &[Display]) -> Result<(usize, Vec<Option<Panel>>)> {
     let count = displays.len();
     let needle = pattern.map(|p| p.to_lowercase());
@@ -405,22 +448,60 @@ fn choose(pattern: Option<&str>, displays: &[Display]) -> Result<(usize, Vec<Opt
     // between the two enumerations reads as the same silence as a panel that
     // would not answer. Every platform asks with the same three attempts (see
     // [`read_panel`]), so a flaky-but-alive panel answers here instead of being
-    // mistaken for a silent one, and steps 3 and 4 below are what choose when a
+    // mistaken for a silent one, and steps 3 and 4 are what choose when a
     // panel stays silent through all of them.
     let panels: Vec<Option<Panel>> = probe_panels(count, read_panel)
         .into_iter()
         .map(|read| read.flatten())
         .collect();
 
-    // The rest of step 1: the name the panel publishes in its own capability
-    // string. On the desk this was built for, this is the step that picks the ASUS
-    // over the LG.
-    if let Some(name) = &needle
-        && let Some(idx) = panels.iter().position(|panel| {
+    let index = decide(pattern, displays, &panels)?;
+    Ok((index, panels))
+}
+
+/// The part of [`choose`] that needs the capability strings in hand: the name a
+/// panel publishes in its own string, the panel that declares an input list, and
+/// when none does the one that answers a VCP 0x60 read - with a refusal for a
+/// desk where more than one panel qualifies either way.
+///
+/// The two choices that need no reads are not here: [`choose`] answers the free
+/// name match and the one-panel desk before it probes anything, and
+/// [`read_desk_unlocked`] repeats the one-panel desk, because a sweep of one panel
+/// is not a choice between anything.
+///
+/// Split out so [`read_desk_unlocked`] can pick its panel from the sweep it has
+/// already taken. Deciding from reads that exist is the whole point: the same
+/// question asked from scratch would enumerate the desk again and read every
+/// panel's capability string again, which is how one window open used to cost two
+/// sweeps of the desk and the first hotkey press a third.
+fn decide(pattern: Option<&str>, displays: &[Display], panels: &[Option<Panel>]) -> Result<usize> {
+    let needle = pattern.map(|p| p.to_lowercase());
+
+    // Step 1, in the same two halves and the same order `choose` splits them
+    // around the probe, so that a sweep and a `resolve` of the same desk answer
+    // the same pattern with the same panel: the backend's own fields (id, EDID
+    // name, manufacturer) first, because a pattern that names a panel that way is
+    // the config pointing at it by name, and a second panel that only mentions the
+    // same word in its capability string must not outvote it. From `choose` the
+    // first half is a re-check that cannot fire - it failed before the probe was
+    // worth asking about - and from a sweep it is the half that keeps a named macOS
+    // desk from landing on the ambiguity refusal instead of its panel.
+    if let Some(name) = &needle {
+        if let Some(idx) = displays
+            .iter()
+            .position(|d| haystacks(d, None).iter().any(|s| s.contains(name.as_str())))
+        {
+            return Ok(idx);
+        }
+
+        // The rest of step 1: the name the panel publishes in its own capability
+        // string. On the desk this was built for, this is the step that picks the
+        // ASUS over the LG.
+        if let Some(idx) = panels.iter().position(|panel| {
             caps_model(panel.as_ref()).is_some_and(|m| m.to_lowercase().contains(name.as_str()))
-        })
-    {
-        return Ok((idx, panels));
+        }) {
+            return Ok(idx);
+        }
     }
 
     // Step 3. A panel that goes to the trouble of listing its inputs is one this
@@ -436,7 +517,7 @@ fn choose(pattern: Option<&str>, displays: &[Display]) -> Result<(usize, Vec<Opt
             "declares an input list",
             &declared,
             displays,
-            &panels,
+            panels,
             pattern,
         ));
     }
@@ -451,18 +532,19 @@ fn choose(pattern: Option<&str>, displays: &[Display]) -> Result<(usize, Vec<Opt
             // and all of them at once, because on a desk this far down, every
             // sleeper left until here is a full timeout and they can wait
             // together. A silent probe thread counts as not answering.
-            let answering: Vec<usize> =
-                probe_panels(count, |d| d.handle.get_vcp_feature(INPUT_SELECT).is_ok())
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(n, answered)| matches!(answered, Some(true)).then_some(n))
-                    .collect();
+            let answering: Vec<usize> = probe_panels(displays.len(), |d| {
+                d.handle.get_vcp_feature(INPUT_SELECT).is_ok()
+            })
+            .into_iter()
+            .enumerate()
+            .filter_map(|(n, answered)| matches!(answered, Some(true)).then_some(n))
+            .collect();
             if answering.len() > 1 {
                 return Err(ambiguous(
                     "answers input select",
                     &answering,
                     displays,
-                    &panels,
+                    panels,
                     pattern,
                 ));
             }
@@ -470,14 +552,14 @@ fn choose(pattern: Option<&str>, displays: &[Display]) -> Result<(usize, Vec<Opt
         }
     };
     if let Some(idx) = chosen {
-        return Ok((idx, panels));
+        return Ok(idx);
     }
 
     // Probing means asking every panel, so the failure listing has to be
     // taken after the reads that produced these names, from what came back.
     let list: Vec<String> = displays
         .iter()
-        .zip(&panels)
+        .zip(panels)
         .map(|(d, panel)| describe(d, caps_model(panel.as_ref())))
         .collect();
     Err(anyhow!(
@@ -545,7 +627,27 @@ fn decide_pair(pattern: Option<&str>) -> Result<(Vec<Display>, Resolved)> {
         bail!("no DDC/CI-capable monitors found (is DDC/CI enabled in the monitor's OSD?)");
     }
     let (index, panels) = choose(pattern, &displays)?;
-    let r = Resolved {
+    // The record first, while the enumeration it counts panels in is still a
+    // borrow: the tuple below moves that enumeration out to the caller.
+    let resolved = resolution(index, &displays, &panels, pattern);
+    Ok((displays, resolved))
+}
+
+/// What a decision leaves behind, from the desk it was made against and the
+/// reads it was made from: the winner's position, the size of the desk that
+/// position indexes, and the two strings a switch by that position still needs.
+///
+/// Built here rather than at each call site so [`resolve`]'s cache and
+/// [`read_desk_unlocked`]'s are the same record: a press that arrives with a
+/// seeded one and a press that resolves its own differ in nothing but who paid
+/// for the sweep.
+fn resolution(
+    index: usize,
+    displays: &[Display],
+    panels: &[Option<Panel>],
+    pattern: Option<&str>,
+) -> Resolved {
+    Resolved {
         index,
         panels: displays.len(),
         pattern: pattern.map(str::to_string),
@@ -553,8 +655,7 @@ fn decide_pair(pattern: Option<&str>) -> Result<(Vec<Display>, Resolved)> {
             .get(index)
             .and_then(|slot| slot.as_ref())
             .and_then(|read| read.model.clone()),
-    };
-    Ok((displays, r))
+    }
 }
 
 /// The name a user recognises for one panel: what it calls itself in its capability
@@ -616,6 +717,14 @@ fn ambiguous(
 /// Every connected monitor, for a combo box. Holds [`with_ddc`]'s lock for the
 /// whole listing, so a second reader of the same desk waits its turn instead of
 /// interleaving transactions with this one.
+///
+/// Nothing in this app calls it since both settings windows started reading the
+/// desk once at startup ([`read_desk`], whose `entries` is exactly what this
+/// returns): a window that wanted its combo from here would be paying for a
+/// second sweep of every panel. It stays as the listing entry point - the shape a
+/// combo box needs, and the one question that does not need a chosen panel - and
+/// `entries` is where that shape is built, shared with the desk read.
+#[allow(dead_code)]
 pub fn list_displays() -> Result<Vec<DisplayEntry>> {
     with_ddc(list_displays_unlocked)
 }
@@ -627,9 +736,9 @@ pub fn list_displays() -> Result<Vec<DisplayEntry>> {
 /// the string behind the input lists below - so every platform is asked, through
 /// [`read_panel`]'s retries. That read is a DDC transaction per panel, all of
 /// them run at once by [`probe_panels`] so a sleeping panel cannot hold the combo
-/// empty for its timeout and then hand over to the next sleeper's; both settings
-/// windows still run this on a worker thread rather than in the window procedure,
-/// because the caller cannot pump window messages while it waits either way.
+/// empty for its timeout and then hand over to the next sleeper's; the caller runs
+/// this on a worker thread rather than in the window procedure, because it cannot
+/// pump window messages while it waits either way.
 fn list_displays_unlocked() -> Result<Vec<DisplayEntry>> {
     let displays = Display::enumerate();
     if displays.is_empty() {
@@ -642,13 +751,24 @@ fn list_displays_unlocked() -> Result<Vec<DisplayEntry>> {
         .into_iter()
         .map(|read| read.flatten())
         .collect();
+    Ok(entries(&displays, &panels))
+}
+
+/// The combo's items for an enumerated desk whose capability strings have been
+/// read: one line per panel, in enumeration order, with the `[#n]` suffix on the
+/// labels that repeat.
+///
+/// Split out of [`list_displays_unlocked`] because the desk read has the same two
+/// lists in hand and has to answer for the same combo: what the sweep is for is
+/// not a second opinion about what the panels are called.
+fn entries(displays: &[Display], panels: &[Option<Panel>]) -> Vec<DisplayEntry> {
     let mut entries: Vec<DisplayEntry> = displays
         .iter()
-        .zip(&panels)
+        .zip(panels)
         .enumerate()
         .map(|(n, (d, panel))| DisplayEntry {
             label: base_label(d, caps_model(panel.as_ref())),
-            pattern: unique_pattern(n, &displays, &panels),
+            pattern: unique_pattern(n, displays, panels),
         })
         .collect();
 
@@ -676,7 +796,7 @@ fn list_displays_unlocked() -> Result<Vec<DisplayEntry>> {
             entry.label = format!("{} [#{n}]", entry.label);
         }
     }
-    Ok(entries)
+    entries
 }
 
 /// The combo line for one monitor before the index suffix: the model name and
@@ -798,13 +918,32 @@ fn shortest_unique(name: &str, others: &[String]) -> Option<String> {
 }
 
 /// Read the current input and the declared input list from one monitor. Holds
-/// [`with_ddc`]'s lock across the pick and both reads, so the window's other job
-/// cannot start its own transactions on that panel in between.
+/// [`with_ddc`]'s lock across the pick and both reads, so a desk sweep or a hotkey
+/// press cannot start its own transactions on that panel in between.
+///
+/// Both settings windows still call this for the two refreshes that need nothing
+/// else: another monitor picked in the combo, and the Reset that names a different
+/// panel. The sweep the app does at startup ([`read_desk`]) answers the same two
+/// reads for the panel the config names, in company with the listing.
 pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     with_ddc(move || read_targets_unlocked(monitor))
 }
 
-/// Read the current input and the declared input list from one monitor.
+/// [`read_targets`]'s pick and reads: [`find_monitor`], then [`read_targets_of`]
+/// on the panel it chose. What stays an error is never reaching the panel at all:
+/// enumeration or the pick failing means there is no monitor to say anything
+/// about, and the window has to say that. A desk the pick cannot choose between is
+/// the pick's refusal, said in [`decide`]'s words.
+fn read_targets_unlocked(monitor: Option<&str>) -> Result<Targets> {
+    let (mut mon, panel) = find_monitor(monitor)?;
+    Ok(read_targets_of(&mut mon, panel))
+}
+
+/// The two reads of a panel that has already been chosen: its current input and
+/// the input list its capability string declares, in the order that keeps them
+/// from costing each other. Shared by [`read_targets_unlocked`] and
+/// [`read_desk_unlocked`], which is why the order and the soft failures are said
+/// once here instead of in both callers.
 ///
 /// Both reads are soft where silence is a real answer: a panel with no Input
 /// Select, or one whose capability string declares no `60(...)`, is a normal
@@ -815,12 +954,8 @@ pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
 /// attempts is soft the same way: the list stays empty and the failure goes to
 /// the log, because throwing away a `current` the panel *did* answer with is the
 /// worse outcome - that is what an `Err` here used to do, and the window paid
-/// for it by blanking the current value as well as the list. What stays an error
-/// is never reaching the panel at all: enumeration or the pick failing means
-/// there is no monitor to say anything about, and the window has to say that.
-fn read_targets_unlocked(monitor: Option<&str>) -> Result<Targets> {
-    let (mut mon, panel) = find_monitor(monitor)?;
-
+/// for it by blanking the current value as well as the list.
+fn read_targets_of(mon: &mut Display, panel: Panel) -> Targets {
     // The order of the two reads below is not interchangeable: this one is a
     // single register round trip and the value the window cannot render without,
     // and the list behind it is a 1.1 kB read that this panel is known to fail
@@ -845,7 +980,7 @@ fn read_targets_unlocked(monitor: Option<&str>) -> Result<Targets> {
     let values = if !panel.values.is_empty() {
         panel.values
     } else {
-        match read_panel(&mut mon) {
+        match read_panel(mon) {
             Some(read) => read.values,
             // Three attempts and no answer leaves the list empty, which the UI
             // shows as no items with the field still editable: what the panel
@@ -859,7 +994,74 @@ fn read_targets_unlocked(monitor: Option<&str>) -> Result<Targets> {
         }
     };
 
-    Ok(Targets { current, values })
+    Targets { current, values }
+}
+
+/// One sweep of the desk: every panel's name, the chosen panel's readings, and
+/// the position the hotkey can cache, all from a single enumerate + probe.
+/// Holds [`with_ddc`]'s lock for the whole thing, so nothing else can be
+/// mid-transaction on a panel this is reading.
+pub fn read_desk(monitor: Option<&str>) -> Result<Desk> {
+    with_ddc(move || read_desk_unlocked(monitor))
+}
+
+/// [`read_desk`]'s sweep: one enumeration, one capability read per panel, and
+/// then only decisions and the chosen panel's own two reads.
+///
+/// The arithmetic this replaces: the settings window used to start two jobs when
+/// it opened - the combo's listing and the input read - and both enumerate the
+/// desk and read every panel's capability string, so the window waited through
+/// two sweeps in series behind the one hardware lock. The hotkey's first press
+/// was a third, because its cached index started empty and `resolve` asks the
+/// desk the same questions. One sweep, and the `Resolved` that comes out of it
+/// handed to `hotkey::HotkeyController::seed`, leaves the window and the first
+/// press costing no DDC reads at all.
+fn read_desk_unlocked(monitor: Option<&str>) -> Result<Desk> {
+    let mut displays = Display::enumerate();
+    if displays.is_empty() {
+        bail!("no DDC/CI-capable monitors found (is DDC/CI enabled in the monitor's OSD?)");
+    }
+    // The sweep itself: one capability read per panel, concurrently, kept at the
+    // panel's own position. Everything below is answered from these reads.
+    let mut panels: Vec<Option<Panel>> = probe_panels(displays.len(), read_panel)
+        .into_iter()
+        .map(|read| read.flatten())
+        .collect();
+    let entries = entries(&displays, &panels);
+    // Step 2 of the decision, kept out of [`decide`] for the reason `choose` keeps
+    // it out too: one panel is not a choice, whatever that panel answered. Without
+    // it the one panel that declares no inputs and does not answer input select
+    // would be a refusal here and a monitor `read_targets` drives every day.
+    let decision = match displays.len() {
+        1 => Ok(0),
+        _ => decide(monitor, &displays, &panels),
+    };
+    let chosen = match decision {
+        // A desk this app cannot choose between is an answer, not a failed read:
+        // the combo has to fill from `entries` to give the user the panel to pick,
+        // and the refusal is the sentence that tells them to pick it.
+        Err(e) => Err(e),
+        // Defensive: `decide` answers with a position in the two lists it was
+        // handed, and [`probe_panels`] returns one slot per enumeration slot, so
+        // an index outside both is the desk changing shape inside one sweep. It is
+        // said rather than indexed past.
+        Ok(index) if index >= displays.len() || index >= panels.len() => Err(anyhow!(
+            "chosen monitor #{index} is not on a desk of {}",
+            displays.len()
+        )),
+        Ok(index) => {
+            // The cached decision is taken before the panel's own read is moved
+            // out of the sweep, because the `model(...)` it keeps is one of the
+            // things that read answered.
+            let resolved = resolution(index, &displays, &panels, monitor);
+            let panel = panels[index].take().unwrap_or_default();
+            Ok(Chosen {
+                targets: read_targets_of(&mut displays[index], panel),
+                resolved,
+            })
+        }
+    };
+    Ok(Desk { entries, chosen })
 }
 
 /// Write what the config asks for, to the panel a [`resolve`] picked. Holds
