@@ -79,6 +79,63 @@ pub struct Panel {
     pub values: Vec<u8>,
 }
 
+/// Ask every panel position the same DDC question, one worker thread per
+/// panel, and return the answers in position order.
+///
+/// Every transaction against a panel that has gone to sleep costs the full
+/// transport timeout (~30 s on Windows), so the serial loops this replaced
+/// made a two-panel desk wait twice as long as a one-panel desk to learn the
+/// same thing - which is what left the settings window's monitor combo empty
+/// for a minute and could stall a hotkey press for tens of seconds. One
+/// thread per panel turns the worst case back into one timeout however many
+/// panels are asleep.
+///
+/// `Display` cannot be handed to a worker: it holds the raw platform handle
+/// (`PHYSICAL_MONITOR`'s `HMONITOR` on Windows, an `IOAVService` reference on
+/// macOS) and `ddc-hi` marks neither `Send` - the compiler says so. So each
+/// worker enumerates the desk itself and probes its own position. Enumeration
+/// walks the desktop's monitor list and opens a handle; it runs no DDC
+/// transaction, so doing it once per thread is cheap, and position `n` is the
+/// panel the caller's own enumeration put at `n` unless somebody hot-plugged
+/// in between. A panel that vanished, or a probe that panicked, comes back
+/// `None` - the same answer a panel that refuses to talk gives, so no caller
+/// has to treat it as anything new.
+fn probe_panels<T, F>(count: usize, probe: F) -> Vec<Option<T>>
+where
+    T: Send,
+    F: Fn(&mut Display) -> T + Sync,
+{
+    // Scoped threads: the workers borrow `probe`, and `scope` joins them all
+    // before returning, so nothing can outlive it. The caller waits for every
+    // panel to answer (or time out); the point is that they do so at once.
+    let probe = &probe;
+    thread::scope(|s| {
+        (0..count)
+            .map(|n| {
+                s.spawn(move || {
+                    let mut mine = Display::enumerate();
+                    // `get_mut`, not indexing: this thread's desk can be
+                    // shorter than the caller's if a panel went away.
+                    mine.get_mut(n).map(probe)
+                })
+            })
+            // Collect the handles before joining any: spawning and joining
+            // one at a time would serialise the timeouts straight back in.
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|worker| {
+                worker.join().unwrap_or_else(|_| {
+                    // A panicking probe is a bug in the probe, not a state of
+                    // the desk: report that position as silent and let the
+                    // switch continue on the panels that did answer.
+                    log("a panel probe thread panicked; treating that panel as silent");
+                    None
+                })
+            })
+            .collect()
+    })
+}
+
 /// Read one panel's capability string and take both answers from it.
 ///
 /// One read, not two: a probe that wants the name and the input list asks each
@@ -174,8 +231,10 @@ fn haystacks(d: &Display, panel: Option<&Panel>) -> Vec<String> {
 /// (`monitor = "PG32UCWM"`) matches none of the fields `ddc-hi` fills in - which is
 /// why step 1 also reads the capability string: the panel publishes its name there
 /// itself, and that read is what tells the two apart. The cost is one capability
-/// read per candidate, on a caller's worker thread; a panel that has stopped
-/// answering costs its usual timeout and then loses.
+/// read per candidate, every candidate asked at the same moment (see
+/// [`choose`]), so even a desk where every panel is asleep waits one transport
+/// timeout rather than one per panel; a panel that has stopped answering then
+/// loses.
 ///
 /// Both steps refuse to pick when more than one panel qualifies, and that refusal
 /// is the point of this function. Two panels that both answer is the normal state
@@ -196,6 +255,26 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
     if displays.is_empty() {
         bail!("no DDC/CI-capable monitors found (is DDC/CI enabled in the monitor's OSD?)");
     }
+    let (idx, mut panels) = choose(pattern, &displays)?;
+    // `choose` answers in the same order `enumerate` gave, so one index picks
+    // the panel and its capability read out of the two lists together.
+    Ok((
+        displays.swap_remove(idx),
+        panels.swap_remove(idx).unwrap_or_default(),
+    ))
+}
+
+/// Steps 1 through 5 of [`find_monitor`] against an already-enumerated desk,
+/// answering with the chosen panel's index and one capability read per panel
+/// in enumeration order (`None` for panels that stayed silent, and for every
+/// panel when the choice was made without asking).
+///
+/// Split out so [`resolve`] can run the same decision and keep only the
+/// winner's position, and so the DDC it does is all [`probe_panels`]-
+/// concurrent: on a desk with a sleeping panel the wait is one timeout, not
+/// one per panel.
+fn choose(pattern: Option<&str>, displays: &[Display]) -> Result<(usize, Vec<Option<Panel>>)> {
+    let count = displays.len();
     let needle = pattern.map(|p| p.to_lowercase());
 
     // The part of step 1 that is free: everything the backend knows without asking
@@ -205,21 +284,31 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
             .iter()
             .position(|d| haystacks(d, None).iter().any(|s| s.contains(name.as_str())))
     {
-        return Ok((displays.swap_remove(idx), Panel::default()));
+        // Nothing was read, and the panel list step 5 would print is not needed:
+        // an empty slot per panel is the same "nothing known" the callers of a
+        // freshly-matched panel already handle.
+        return Ok((idx, (0..count).map(|_| None).collect()));
     }
 
     // Step 2, before the rest of step 1: with one panel there is nothing to choose,
     // so reading its capability string to check a name could only end up returning
     // the same panel a DDC transaction later.
-    if displays.len() == 1 {
-        return Ok((displays.remove(0), Panel::default()));
+    if count == 1 {
+        return Ok((0, (0..count).map(|_| None).collect()));
     }
 
-    // Past here the panels have to be asked. One capability read each, kept for
-    // every question below (its name, its input list, and the listing in step 5)
-    // rather than read once per question: each read is a DDC transaction, and twice
-    // as many of them is twice the wait on a desk where a panel is asleep.
-    let mut panels: Vec<Option<Panel>> = displays.iter_mut().map(read_panel).collect();
+    // Past here the panels have to be asked. One capability read each, all of
+    // them running at once (asked in turn, a desk with a sleeping panel pays
+    // the full transport timeout per sleeper, which is what left the settings
+    // window staring at an empty combo), and kept for every question below
+    // (its name, its input list, and the listing in step 5) rather than read
+    // once per question. A probe thread that died or a panel that vanished
+    // between the two enumerations reads as the same silence as a panel that
+    // would not answer.
+    let panels: Vec<Option<Panel>> = probe_panels(count, read_panel)
+        .into_iter()
+        .map(|read| read.flatten())
+        .collect();
 
     // The rest of step 1: the name the panel publishes in its own capability
     // string. On the desk this was built for, this is the step that picks the ASUS
@@ -229,10 +318,7 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
             caps_model(panel.as_ref()).is_some_and(|m| m.to_lowercase().contains(name.as_str()))
         })
     {
-        return Ok((
-            displays.swap_remove(idx),
-            panels.swap_remove(idx).unwrap_or_default(),
-        ));
+        return Ok((idx, panels));
     }
 
     // Step 3. A panel that goes to the trouble of listing its inputs is one this
@@ -247,7 +333,7 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
         return Err(ambiguous(
             "declares an input list",
             &declared,
-            &displays,
+            displays,
             &panels,
             pattern,
         ));
@@ -259,17 +345,21 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
         Some(idx) => Some(*idx),
         None => {
             // Every candidate is asked rather than stopping at the first that says
-            // yes, because "more than one answered" is the answer needed here.
-            let answering: Vec<usize> = displays
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(n, d)| d.handle.get_vcp_feature(INPUT_SELECT).ok().map(|_| n))
-                .collect();
+            // yes, because "more than one answered" is the answer needed here -
+            // and all of them at once, because on a desk this far down, every
+            // sleeper left until here is a full timeout and they can wait
+            // together. A silent probe thread counts as not answering.
+            let answering: Vec<usize> =
+                probe_panels(count, |d| d.handle.get_vcp_feature(INPUT_SELECT).is_ok())
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(n, answered)| matches!(answered, Some(true)).then_some(n))
+                    .collect();
             if answering.len() > 1 {
                 return Err(ambiguous(
                     "answers input select",
                     &answering,
-                    &displays,
+                    displays,
                     &panels,
                     pattern,
                 ));
@@ -278,14 +368,11 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
         }
     };
     if let Some(idx) = chosen {
-        return Ok((
-            displays.swap_remove(idx),
-            panels.swap_remove(idx).unwrap_or_default(),
-        ));
+        return Ok((idx, panels));
     }
 
-    // Probing means asking each panel in turn, so the failure listing has to be
-    // taken after the reads that produced these names, from what is left.
+    // Probing means asking every panel, so the failure listing has to be
+    // taken after the reads that produced these names, from what came back.
     let list: Vec<String> = displays
         .iter()
         .zip(&panels)
@@ -295,6 +382,66 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
         "several monitors found, none matched {needle:?}, none declared an input list and none answered input select:\n  {}",
         list.join("\n  ")
     ))
+}
+
+/// What [`resolve`] decided about a desk, kept so the hotkey path does not pay
+/// for a capability read on every press.
+///
+/// A tray app switches dozens of times per session; the decision costs one DDC
+/// transaction per panel - up to a full timeout each when a panel is asleep -
+/// and paying that again per press is what made a hotkey stall for tens of
+/// seconds. The pattern names a panel that can be found by index once the desk
+/// has been enumerated, and enumeration runs no DDC, so a later press
+/// re-enumerates and indexes instead of re-asking.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    /// The chosen panel's position in `Display::enumerate()`'s order.
+    pub index: usize,
+    /// How many panels existed when the choice was made. A desk that now
+    /// enumerates a different number has lost, gained or re-ordered panels,
+    /// and that is what makes [`apply_resolved`] re-resolve rather than write
+    /// to whatever sits at the old position.
+    pub panels: usize,
+    /// The `monitor =` pattern this answers. The hotkey handler compares it
+    /// with the config it just re-read: a different pattern means the user
+    /// picked another panel in the settings window and the resolution is
+    /// stale.
+    pub pattern: Option<String>,
+    /// The chosen panel's `model(...)` from the capability read the decision
+    /// already made, kept so the panel line a switch logs still names the
+    /// panel - the one thing that tells two identical panels apart after the
+    /// fact - without a fresh read. `None` when the decision matched without
+    /// reading, or the panel publishes no name.
+    pub model: Option<String>,
+}
+
+/// Run the [`find_monitor`] decision and keep the answer: the panel's position,
+/// the desk size it was an index into, and the two strings a later switch by
+/// that position needs. This is the DDC-asking half of a switch; do it once
+/// and reuse the result through [`apply_resolved`].
+pub fn resolve(pattern: Option<&str>) -> Result<Resolved> {
+    decide_pair(pattern).map(|(_, r)| r)
+}
+
+/// `resolve` with the enumeration the index belongs to, for `apply_resolved`'s
+/// re-resolve: the new index has to be an index into the same enumeration it
+/// was chosen from, not into another walk of a desk that is busy changing.
+fn decide_pair(pattern: Option<&str>) -> Result<(Vec<Display>, Resolved)> {
+    let displays = Display::enumerate();
+    if displays.is_empty() {
+        bail!("no DDC/CI-capable monitors found (is DDC/CI enabled in the monitor's OSD?)");
+    }
+    let (index, panels) = choose(pattern, &displays)?;
+    let r = Resolved {
+        index,
+        panels: displays.len(),
+        pattern: pattern.map(str::to_string),
+        model: panels
+            .get(index)
+            .and_then(|slot| slot.as_ref())
+            .and_then(|read| read.model.clone()),
+    };
+    Ok((displays, r))
 }
 
 /// The name a user recognises for one panel: what it calls itself in its capability
@@ -356,14 +503,23 @@ fn ambiguous(
 /// Every connected monitor, for a combo box.
 ///
 /// Reads every panel's capability string, which is where the only name a Windows
-/// panel has is written. That is a DDC transaction per panel, so both settings
-/// windows run this on a worker thread rather than in the window procedure.
+/// panel has is written. That is a DDC transaction per panel, all of them run at
+/// once by [`probe_panels`] so a sleeping panel cannot hold the combo empty for
+/// its timeout and then hand over to the next sleeper's; both settings windows
+/// still run this on a worker thread rather than in the window procedure,
+/// because the caller cannot pump window messages while it waits either way.
 pub fn list_displays() -> Result<Vec<DisplayEntry>> {
-    let mut displays = Display::enumerate();
+    let displays = Display::enumerate();
     if displays.is_empty() {
         bail!("no DDC/CI-capable monitors found (is DDC/CI enabled in the monitor's OSD?)");
     }
-    let panels: Vec<Option<Panel>> = displays.iter_mut().map(read_panel).collect();
+    // One capability read per panel, concurrently, kept at the panel's own
+    // position: a vanished panel or a dead probe thread reads as the same
+    // silence as a panel that would not answer.
+    let panels: Vec<Option<Panel>> = probe_panels(displays.len(), read_panel)
+        .into_iter()
+        .map(|read| read.flatten())
+        .collect();
     let mut entries: Vec<DisplayEntry> = displays
         .iter()
         .zip(&panels)
@@ -554,7 +710,69 @@ pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     Ok(Targets { current, values })
 }
 
-/// Write what the config asks for: the pre-writes in order, then Input Select.
+/// Write what the config asks for, to the panel a [`resolve`] picked: the
+/// pre-writes in order, then Input Select.
+///
+/// The fast path reads no capability string. It enumerates - opening handles
+/// is all that is, no DDC - and while the desk still has the number of panels
+/// the decision was made against, writes to `r.index`. A different count means
+/// panels came or went and every position may have moved, so the decision runs
+/// again and `r` is updated before anything is written; the caller's cache is
+/// then correct for the next press too.
+///
+/// A resolution made while a second panel was asleep is deliberately kept
+/// across that panel waking: `resolve` refuses a desk where two panels
+/// declare inputs, so a fresh probe after the wake would refuse a switch the
+/// user has made from this desk a hundred times. Until the panel *count*
+/// changes, the cached index is the one case where it is *more* correct than
+/// re-asking, and it stays in use.
+///
+/// Assumes the caller already waited `delay_ms` if it wanted to. The `Ok`
+/// value and the failure of a write are [`apply`]'s.
+pub fn apply_resolved(cfg: &Config, r: &mut Resolved) -> Result<String> {
+    let mut displays = Display::enumerate();
+    if displays.len() != r.panels {
+        // The desk changed under the cache: decide again, against the very
+        // enumeration the new index comes from, and hand the caller the
+        // refreshed answer.
+        let (fresh, next) = decide_pair(cfg.monitor.as_deref())?;
+        displays = fresh;
+        *r = next;
+    }
+    // Defensive: `decide_pair` only ever indexes within its own enumeration,
+    // and the count check above held, so this is the desk changing twice in
+    // the space of one switch. A failed write clears the caller's cache.
+    let Some(mon) = displays.get_mut(r.index) else {
+        bail!(
+            "monitor #{} is gone from a desk of {}; switch again to re-resolve",
+            r.index,
+            displays.len()
+        );
+    };
+    write(mon, cfg)?;
+    Ok(describe(mon, r.model.as_deref()))
+}
+
+/// The DDC writes of a switch against a chosen panel: the pre-writes in order,
+/// each followed by [`WRITE_GAP`], then Input Select itself.
+fn write(mon: &mut Display, cfg: &Config) -> Result<()> {
+    for w in &cfg.pre_writes {
+        mon.handle
+            .set_vcp_feature(w.code, w.value)
+            .with_context(|| format!("writing VCP 0x{:02X} = 0x{:X}", w.code, w.value))?;
+        thread::sleep(WRITE_GAP);
+    }
+    mon.handle
+        .set_vcp_feature(INPUT_SELECT, cfg.target_input)
+        .with_context(|| format!("setting input to 0x{:X}", cfg.target_input))
+}
+
+/// Write what the config asks for, resolving the panel from scratch first:
+/// [`resolve`] followed by [`apply_resolved`].
+///
+/// This is the one-shot path - `monswitch switch` and the settings windows'
+/// "Switch now" - where there is nothing to cache. The hotkey keeps its
+/// [`Resolved`] across presses and calls [`apply_resolved`] directly.
 ///
 /// Assumes the caller already waited `delay_ms` if it wanted to.
 ///
@@ -567,15 +785,6 @@ pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
 /// what makes that line worth reading on Windows, and it is already in hand because
 /// picking the panel by probing read it.
 pub fn apply(cfg: &Config) -> Result<String> {
-    let (mut mon, panel) = find_monitor(cfg.monitor.as_deref())?;
-    for w in &cfg.pre_writes {
-        mon.handle
-            .set_vcp_feature(w.code, w.value)
-            .with_context(|| format!("writing VCP 0x{:02X} = 0x{:X}", w.code, w.value))?;
-        thread::sleep(WRITE_GAP);
-    }
-    mon.handle
-        .set_vcp_feature(INPUT_SELECT, cfg.target_input)
-        .with_context(|| format!("setting input to 0x{:X}", cfg.target_input))?;
-    Ok(describe(&mon, panel.model.as_deref()))
+    let mut r = resolve(cfg.monitor.as_deref())?;
+    apply_resolved(cfg, &mut r)
 }

@@ -16,7 +16,7 @@ use monswitch::vesa;
 use std::{
     str::FromStr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
@@ -40,6 +40,13 @@ struct Live {
     /// Set while a switch is running or still settling, so a held combo cannot
     /// fire twice.
     busy: AtomicBool,
+    /// The panel the hotkey writes to, once resolved, and `None` before the
+    /// first press and after any failure. The decision behind it costs one
+    /// capability read per panel (a full timeout each when a panel is asleep)
+    /// and a tray app switches dozens of times per session, so the desk is
+    /// probed once and later presses switch by the cached index - see
+    /// [`ddc::resolve`] and [`ddc::apply_resolved`].
+    resolved: Mutex<Option<ddc::Resolved>>,
 }
 
 /// Owns the hotkey registration. Keep one alive for the process, created on the
@@ -58,6 +65,7 @@ impl HotkeyController {
         let live = Arc::new(Live {
             id: AtomicU32::new(NO_HOTKEY),
             busy: AtomicBool::new(false),
+            resolved: Mutex::new(None),
         });
 
         let handler = Arc::clone(&live);
@@ -92,16 +100,45 @@ impl HotkeyController {
                     // The grace period the config asks for, so the keys are up
                     // before the USB hub moves.
                     thread::sleep(Duration::from_millis(cfg.delay_ms));
-                    match ddc::apply(&cfg) {
-                        // The panel's own line, not just "it worked": with two
-                        // identical panels on the desk this is the only record of
-                        // which one the write reached. The value is in the same
-                        // plain decimal the windows and the config use.
-                        Ok(panel) => log(&format!(
-                            "switched input to {target} on {panel}",
-                            target = vesa::describe(cfg.target_input),
-                        )),
-                        Err(e) => log(&format!("switch failed: {e:#}")),
+                    // Resolve the panel once and switch by its index after:
+                    // the probing path reads every panel's capability string,
+                    // and paying that - up to a transport timeout per sleeping
+                    // panel - on every press is what stalled the hotkey for
+                    // tens of seconds. `apply_resolved` still checks the panel
+                    // count, and a changed `monitor` setting re-resolves
+                    // through the pattern compare below. A poisoned lock means
+                    // a press died mid-switch, not that the cache is wrong:
+                    // take the guard rather than kill the handler thread.
+                    let mut cached = live.resolved.lock().unwrap_or_else(|e| e.into_inner());
+                    if cached.as_ref().is_none_or(|r| r.pattern != cfg.monitor) {
+                        // First press of this run, or the user picked another
+                        // panel: ask the desk once, now.
+                        *cached = match ddc::resolve(cfg.monitor.as_deref()) {
+                            Ok(r) => Some(r),
+                            Err(e) => {
+                                log(&format!("switch failed: {e:#}"));
+                                None
+                            }
+                        };
+                    }
+                    if let Some(r) = cached.as_mut() {
+                        match ddc::apply_resolved(&cfg, r) {
+                            // The panel's own line, not just "it worked": with two
+                            // identical panels on the desk this is the only record of
+                            // which one the write reached. The value is in the same
+                            // plain decimal the windows and the config use.
+                            Ok(panel) => log(&format!(
+                                "switched input to {target} on {panel}",
+                                target = vesa::describe(cfg.target_input),
+                            )),
+                            Err(e) => {
+                                // A failed write may mean the panel is not where
+                                // the cached index says it is: drop the cache so
+                                // the next press re-resolves from the desk itself.
+                                *cached = None;
+                                log(&format!("switch failed: {e:#}"));
+                            }
+                        }
                     }
                     // Ignore stray repeats while the monitor re-syncs.
                     thread::sleep(REARM);
