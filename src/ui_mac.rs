@@ -1,0 +1,1816 @@
+//! The macOS settings window, the menu bar item and the `NSApplication` loop
+//! that drives both.
+//!
+//! The mirror of `ui_win`: the same controls, the same wording and the same
+//! rules about what may run on which thread. The thread that owns everything the
+//! user can touch is the main thread, because AppKit is main-thread only, and the
+//! loop that serves both the window and the menu bar item is
+//! `NSApplication::run` - the same reason Windows has one `GetMessage` loop for
+//! the dialog and the tray icon.
+//!
+//! The window is meant to be closed most of the time and the menu bar item is the
+//! only way back in, so nothing about closing the window ends the process:
+//! `windowShouldClose:` hides it, and the application delegate says the last
+//! window closing is no reason to quit. Only the menu's Quit stops the hotkey.
+//!
+//! DDC/CI is why there are job threads here too: a capability-string read costs
+//! hundreds of milliseconds per monitor and a VCP write can block for a second on
+//! a panel that has stopped answering, so no `ddc::` call ever runs on the main
+//! thread. A worker drops its result in a shared queue and a repeating timer moves
+//! it into the controls.
+
+use crate::{ddc, hotkey, log, parse_num};
+use anyhow::{Result, anyhow};
+use monswitch::config::{self, Config, LoadStatus};
+use monswitch::keycombo::KeyCombo;
+use monswitch::vesa;
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox, NSBoxType,
+    NSButton, NSColor, NSComboBox, NSEvent, NSEventModifierFlags, NSFont, NSImage,
+    NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStatusBar, NSStatusItem,
+    NSTextField, NSTextFieldBezelStyle, NSUserInterfaceLayoutOrientation,
+    NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSDistributedNotificationCenter, NSEdgeInsets, NSNotification, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::ffi::c_int;
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, Mutex};
+
+/// The status line while the opening DDC reads are in flight. Jobs clear it only
+/// while it is still this text, so the config error that opened the window on a
+/// broken file is not wiped by a read finishing afterwards.
+const READING: &str = "reading the monitor\u{2019}s inputs\u{2026}";
+
+/// The widest grace period worth waiting for a keyboard to move hosts.
+const DELAY_MAX: u64 = 5000;
+
+/// Window title and menu bar tooltip.
+const APP_TITLE: &str = "monswitch";
+
+/// The `NSDistributedNotificationCenter` name a second launch uses to ask the
+/// running instance, in another process, to show its window. Reverse-DNS on
+/// purpose: this name is shared with every other app in the login session.
+const SHOW_NOTIFICATION: &str = "io.dotslash.monswitch.show-settings";
+
+/// Width of everything wide in the window: the monitor popup, the target combo,
+/// the capture field, the
+/// Advanced box and the status label. Fixed rather than derived, because the
+/// monitor names DDC/CI reports are as long as they like, and a window that
+/// changes width when the panel answers is a window whose buttons move.
+const CONTENT_WIDTH: f64 = 380.0;
+
+/// The window stack's padding and the gap between its rows.
+const EDGE_INSET: f64 = 20.0;
+const ROW_SPACING: f64 = 12.0;
+
+/// The caption column and the gaps inside a row.
+const CAPTION_WIDTH: f64 = 78.0;
+const CAPTION_GAP: f64 = 8.0;
+
+/// A control that sits in a caption row: the row is what shares the window's
+/// width, so the control gets what is left of it after the caption.
+const CONTROL_WIDTH: f64 = CONTENT_WIDTH - CAPTION_WIDTH - CAPTION_GAP;
+const DELAY_WIDTH: f64 = 70.0;
+const PRE_WRITES_WIDTH: f64 = 180.0;
+const FIELD_SPACING: f64 = 8.0;
+
+/// The vertical space a titled `NSBox` keeps for its title band. AppKit does not
+/// report it, so it is measured rather than derived: too small and the fields
+/// touch the rule, too large and there is a gap under the word "Advanced".
+const BOX_TITLE_BAND: f64 = 18.0;
+const BOX_INSET: f64 = 10.0;
+
+/// Secondary text: the two hints and the status line.
+const SMALL_FONT: f64 = 11.0;
+
+/// Three lines of it, which is the height the status block is reserved at.
+const STATUS_BLOCK: f64 = 42.0;
+
+/// How often the job queue is drained on the main thread.
+///
+/// ponytail: a 10 Hz poll of a mutex that is empty almost always, rather than
+/// `dispatch_async_f` with a boxed result. It costs one lock every hundred
+/// milliseconds, and in exchange nothing here hands AppKit a raw pointer it has
+/// to free: the queue is a `Vec<JobResult>`, not a `Vec<*mut c_void>`, and the
+/// main-queue API never appears in this file. Upgrade to `dispatch_async_f` if the
+/// wakeups ever show up in a power trace.
+const DRAIN_SECONDS: f64 = 0.1;
+
+/// Side of the menu bar glyph. The bar is taller and AppKit centres the image, so
+/// this is the visible box, not the clickable one.
+const ICON_SIZE: f64 = 18.0;
+
+/// `flock(2)` operations, spelled out instead of taking a `libc` dependency for
+/// one call. These two have not changed since BSD FFS shipped.
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
+
+/// `errno` for "someone else holds it". macOS has `EWOULDBLOCK` and `EAGAIN` as
+/// the same number.
+const EWOULDBLOCK: i32 = 35;
+
+unsafe extern "C" {
+    /// `flock(2)` from libSystem, which every macOS process links anyway.
+    fn flock(fd: c_int, operation: c_int) -> c_int;
+}
+
+/// What a finished job brought back. The `String` errors are formatted with
+/// `{:#}` by the worker, because the main thread must be able to show a DDC
+/// failure without knowing anything about the layer that produced it.
+enum JobResult {
+    /// The current input and the declared input list of one monitor.
+    Targets(Result<ddc::Targets, String>),
+    /// Every DDC/CI-capable monitor, for the monitor popup.
+    DisplayList(Result<Vec<ddc::DisplayEntry>, String>),
+    /// "Switch now" wrote, or failed to write, the configured input.
+    Applied(Result<(), String>),
+}
+
+/// Everything the window owns. One of these, in a `RefCell`, reached through the
+/// application delegate's ivars: there is no global, so a second window cannot
+/// exist by accident and no callback can hold a stale reference.
+///
+/// The `RefCell` is how objc2 says "mutate from `&self`": an Objective-C method
+/// is handed `&self`, never `&mut self`, so the mutability has to be interior.
+/// Nothing borrows across a call that pumps messages - the one place that could,
+/// the Reset confirmation, asks its question before borrowing - so a borrow can
+/// never be re-entered.
+struct State {
+    /// The live hotkey registration. Created before the window: the UI can only
+    /// offer what the controller can honour.
+    hotkeys: hotkey::HotkeyController,
+    /// What the controls stand for, including a monitor chosen but not saved.
+    cfg: Config,
+    /// What is on disk and registered: the state a failed save rolls back to.
+    saved_cfg: Config,
+    /// Last status line, so a control refresh can put it back.
+    status: String,
+    /// The monitor popup's items, index for index.
+    displays: Vec<ddc::DisplayEntry>,
+    /// The last read of the monitor the popup names.
+    targets: ddc::Targets,
+    /// A combo the user captured and has not saved yet.
+    capture: Option<KeyCombo>,
+    /// Results waiting for the main thread. A queue rather than a one-slot cell
+    /// because the window opens two reads at once, and one slot would let the
+    /// second overwrite the first before anyone looked at either.
+    jobs: Arc<Mutex<Vec<JobResult>>>,
+}
+
+/// The window's controls, so a job's result can be pushed into the one it belongs
+/// to. Filled once, in `applicationDidFinishLaunching:`, which is the only point
+/// at which a window may be built.
+struct Ivars {
+    state: RefCell<State>,
+    /// Opened with the config, kept hidden by the close button for the menu bar
+    /// item to reopen.
+    window: OnceCell<Retained<NSWindow>>,
+    /// Held for the life of the process: dropping the item removes the icon.
+    status_item: OnceCell<Retained<NSStatusItem>>,
+    monitors: OnceCell<Retained<NSPopUpButton>>,
+    current: OnceCell<Retained<NSTextField>>,
+    /// The input to switch to: a list to pick from and a field to type in.
+    targets: OnceCell<Retained<NSComboBox>>,
+    /// The target combo's items, index for index, so a selection is a value
+    /// without reading the item's own label back as text.
+    target_values: RefCell<Vec<u16>>,
+    capture: OnceCell<Retained<CaptureField>>,
+    delay: OnceCell<Retained<NSTextField>>,
+    pre_writes: OnceCell<Retained<NSTextField>>,
+    status: OnceCell<Retained<NSTextField>>,
+    /// Set when the config or the hotkey needs the user: the window shows itself
+    /// instead of sitting invisible on a broken setup.
+    show_at_launch: Cell<bool>,
+}
+
+define_class!(
+    // SAFETY:
+    // - The superclass NSObject has no subclassing requirements.
+    // - `App` is main-thread only, which is what makes the `RefCell`/`OnceCell`
+    //   ivars sound: they are only ever touched from the thread that owns them.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    // The runtime name is prefixed: a bare "App" would collide with anything
+    // else in the process that happens to use it.
+    #[name = "MonswitchApp"]
+    #[ivars = Ivars]
+    struct App;
+
+    // SAFETY: `NSObjectProtocol` has no safety requirements.
+    unsafe impl NSObjectProtocol for App {}
+
+    // SAFETY: both methods have the signatures the protocol declares, and both
+    // are optional ones.
+    unsafe impl NSApplicationDelegate for App {
+        /// The window, the menu bar item and the timer are built here: before
+        /// this there is no run loop for any of them to live in.
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _notification: &NSNotification) {
+            self.build();
+        }
+
+        /// Closing the window hides it, and a menu bar app with no open window is
+        /// the normal state: quitting here would take the hotkey with it.
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn terminates_after_last_window_closed(&self, _app: &NSApplication) -> bool {
+            false
+        }
+    }
+
+    // SAFETY: `windowShouldClose:` has the declared signature and the protocol
+    // requires nothing else.
+    unsafe impl NSWindowDelegate for App {
+        /// The close button hides. Answering `false` is what stops AppKit from
+        /// closing a window that this object holds a `Retained` to.
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, window: &NSWindow) -> bool {
+            self.hide(window);
+            false
+        }
+    }
+
+    // The control actions. Each is wired by selector from the control that sends
+    // it, so AppKit calls them as ordinary messages to `self`.
+    impl App {
+        /// The monitor popup: another monitor is another input list.
+        #[unsafe(method(monitorChanged:))]
+        fn monitor_changed(&self, popup: &NSPopUpButton) {
+            let mut state = self.ivars().state.borrow_mut();
+            let index = popup.indexOfSelectedItem();
+            // No AppKit call below pumps messages, so this borrow cannot be
+            // re-entered while it is held.
+            if let Some(entry) = (index >= 0).then(|| state.displays.get(index as usize)).flatten()
+            {
+                state.cfg.monitor = Some(entry.pattern.clone());
+            }
+            self.read_targets(&state);
+        }
+
+        #[unsafe(method(save:))]
+        fn save_clicked(&self, _sender: &NSButton) {
+            self.save();
+        }
+
+        #[unsafe(method(reset:))]
+        fn reset_clicked(&self, _sender: &NSButton) {
+            // Asked before `State` is borrowed at all: the alert runs its own
+            // modal loop, and a borrow held across that could be re-entered by the
+            // drain timer firing.
+            if self.ask_reset() {
+                self.reset();
+            }
+        }
+
+        #[unsafe(method(showSettings:))]
+        fn show_settings(&self, _sender: &AnyObject) {
+            self.show_window();
+        }
+
+        #[unsafe(method(switchNow:))]
+        fn switch_now_clicked(&self, _sender: &AnyObject) {
+            self.switch_now();
+        }
+
+        /// The only way out of the process, which is why it is the one control
+        /// that does not merely hide something.
+        #[unsafe(method(quitMonswitch:))]
+        fn quit(&self, _sender: &AnyObject) {
+            log("quitting from the menu bar menu");
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+
+        /// Take everything the workers left behind and push it into the controls.
+        /// The whole queue goes at once, so two reads finishing together both
+        /// reach the screen instead of the next tick finding one.
+        #[unsafe(method(drainJobs:))]
+        fn drain_jobs(&self, _timer: &NSTimer) {
+            // The temporary borrow ends with this statement, so the mutable one
+            // below cannot overlap it.
+            let taken = std::mem::take(
+                &mut *self
+                    .ivars()
+                    .state
+                    .borrow()
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if taken.is_empty() {
+                return;
+            }
+            let mut state = self.ivars().state.borrow_mut();
+            for job in taken {
+                match job {
+                    JobResult::DisplayList(Ok(displays)) => {
+                        state.displays = displays;
+                        self.fill_monitors(&mut state);
+                    }
+                    JobResult::Targets(Ok(targets)) => {
+                        state.targets = targets;
+                        self.clear_reading(&mut state);
+                        self.fill_targets(&mut state);
+                    }
+                    JobResult::Applied(Ok(())) => {
+                        let value = state.saved_cfg.target_input;
+                        self.say(&mut state, format!("switched to {}", vesa::describe(value)));
+                        log(&format!("switched to 0x{value:X}"));
+                    }
+                    JobResult::Targets(Err(e)) | JobResult::DisplayList(Err(e)) => {
+                        self.clear_reading(&mut state);
+                        self.say(&mut state, e)
+                    }
+                    JobResult::Applied(Err(e)) => {
+                        self.say(&mut state, format!("switch failed: {e}"))
+                    }
+                }
+            }
+        }
+
+        /// A second launch asked this, the running instance, to show its window.
+        #[unsafe(method(showRequested:))]
+        fn show_requested(&self, _notification: &NSNotification) {
+            self.show_window();
+        }
+    }
+);
+
+// The hotkey capture control: a bordered, read-only text field that takes the
+// keyboard while it is focused.
+//
+// `NSTextField` rather than a bare `NSView` because the field already draws the
+// bezel and the value, which is the same picture the Windows read-only edit
+// gives, and because "the text in the box is the combo" survives a font change on
+// either platform. Being first responder *is* the capture state: entering it
+// unregisters the live hotkey, leaving it puts the old one back.
+define_class!(
+    // SAFETY:
+    // - `NSTextField` is main-thread only and this subclass stays on that thread
+    //   with it.
+    // - The ivars are a single weak reference, so the superclass's teardown has
+    //   nothing of ours to depend on.
+    #[unsafe(super = NSTextField)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MonswitchCaptureField"]
+    #[ivars = Weak<App>]
+    struct CaptureField;
+
+    // SAFETY: `NSObjectProtocol` has no safety requirements.
+    unsafe impl NSObjectProtocol for CaptureField {}
+
+    impl CaptureField {
+        /// A read-only field refuses the keyboard by default; taking it is the
+        /// whole point of this control.
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            // The registration goes first: pressing the new keys while the old
+            // combo is live would switch the monitor mid-capture and move the
+            // keyboard to the other machine before the field saw a single key.
+            if let Some(app) = self.ivars().load() {
+                app.capture_began();
+            }
+            // The accent colour is the "I am listening" signal: a field that looks
+            // unchanged gives no hint that its keys now mean something else.
+            self.setTextColor(Some(&NSColor::controlAccentColor()));
+            // SAFETY: `becomeFirstResponder` takes no argument and returns BOOL.
+            unsafe { msg_send![super(self), becomeFirstResponder] }
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            // SAFETY: `resignFirstResponder` takes no argument and returns BOOL.
+            let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if resigned {
+                // Reaching the end of a capture is any way out of the field:
+                // another control, Save, or closing the window.
+                self.setTextColor(Some(&NSColor::labelColor()));
+                if let Some(app) = self.ivars().load() {
+                    app.capture_ended();
+                }
+            }
+            resigned
+        }
+
+        /// Clicking the field is how capture starts, and a non-editable field
+        /// would pass the click up the responder chain without ever taking the
+        /// keyboard. The superclass's own mouse tracking is deliberately not
+        /// reached: it would start editing or fire a control action.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            if let Some(window) = self.window() {
+                window.makeFirstResponder(Some(self));
+            }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let Some(app) = self.ivars().load() else {
+                return;
+            };
+            let modifiers = held_modifiers(event);
+            // Escape cancels: it keeps the combo that is on disk, so it is the one
+            // key that changes nothing.
+            if event.keyCode() == ESCAPE_CODE {
+                app.capture_cancelled();
+                return;
+            }
+            // A bare Tab is the way out of the field, because a capture box you can
+            // only leave with a mouse is a trap. Tab with a modifier still records:
+            // that is a usable combo.
+            if event.keyCode() == TAB_CODE && modifiers.is_empty() {
+                if let Some(window) = self.window() {
+                    window.selectNextKeyView(Some(self));
+                }
+                return;
+            }
+            match key_combo(event, modifiers) {
+                // A global hotkey with no modifier steals that key from every
+                // window on the desktop, including the one being typed in, so a
+                // named key is only a combo once something is held with it.
+                Some(_) if modifiers.is_empty() => app.capture_needs_modifier(),
+                Some(combo) => app.capture_recorded(combo),
+                // Silence here would look like a dead field: a modifier on its own
+                // is still on the way to a combo, but the numpad, the media keys
+                // and the IME keys never will be, and those get told so.
+                None if is_modifier(event.keyCode()) => {}
+                None => app.capture_unknown_key(),
+            }
+            // Everything is swallowed, so a bare modifier cannot put a character in
+            // the field and Return cannot press Save by mistake.
+        }
+    }
+);
+
+/// macOS virtual key codes. The hotkey layer registers by scancode, so the
+/// capture records by scancode too: the character an event carries changes with
+/// the layout and with Option held, and a combo that lands on a different key on a
+/// different keyboard is not a combo the user can repeat.
+const TAB_CODE: u16 = 48;
+const ESCAPE_CODE: u16 = 53;
+const SPACE_CODE: u16 = 49;
+const RETURN_CODE: u16 = 36;
+const DELETE_CODE: u16 = 51;
+const FORWARD_DELETE_CODE: u16 = 117;
+const CAPS_LOCK_CODE: u16 = 57;
+const COMMAND_CODE: u16 = 55;
+const RIGHT_COMMAND_CODE: u16 = 54;
+const SHIFT_CODE: u16 = 56;
+const RIGHT_SHIFT_CODE: u16 = 60;
+const OPTION_CODE: u16 = 58;
+const RIGHT_OPTION_CODE: u16 = 61;
+const CONTROL_CODE: u16 = 59;
+const RIGHT_CONTROL_CODE: u16 = 62;
+const FUNCTION_CODE: u16 = 63;
+
+/// The four modifiers a combo can hold, from the event's flag bits. The
+/// `Device*` flags are left out: they say which side of the keyboard went down,
+/// and `global-hotkey` registers one id for either side - exactly as it does for
+/// the two Windows keys on Windows.
+fn held_modifiers(event: &NSEvent) -> NSEventModifierFlags {
+    event.modifierFlags().intersection(
+        NSEventModifierFlags::Control
+            | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Shift
+            | NSEventModifierFlags::Command,
+    )
+}
+
+/// Virtual key code as the W3C `code` the config and `global-hotkey` speak, or
+/// `None` when the key cannot be the main key of a combo.
+///
+/// This is the reverse of the table `global-hotkey`'s macOS backend forwards, so
+/// every name returned here is a name `HotKey::from_str` resolves and
+/// `RegisterEventHotKey` accepts, and every key that would be refused after the
+/// user had already pressed Save is refused here instead. Letters, digits and
+/// punctuation are position-based, which is also how the hotkey is registered.
+fn key_name(code: u16) -> Option<&'static str> {
+    let name = match code {
+        0x00 => "KeyA",
+        0x01 => "KeyS",
+        0x02 => "KeyD",
+        0x03 => "KeyF",
+        0x04 => "KeyH",
+        0x05 => "KeyG",
+        0x06 => "KeyZ",
+        0x07 => "KeyX",
+        0x08 => "KeyC",
+        0x09 => "KeyV",
+        0x0A => "IntlBackslash",
+        0x0B => "KeyB",
+        0x0C => "KeyQ",
+        0x0D => "KeyW",
+        0x0E => "KeyE",
+        0x0F => "KeyR",
+        0x10 => "KeyY",
+        0x11 => "KeyT",
+        0x12 => "Digit1",
+        0x13 => "Digit2",
+        0x14 => "Digit3",
+        0x15 => "Digit4",
+        0x16 => "Digit6",
+        0x17 => "Digit5",
+        0x18 => "Equal",
+        0x19 => "Digit9",
+        0x1A => "Digit7",
+        0x1B => "Minus",
+        0x1C => "Digit8",
+        0x1D => "Digit0",
+        0x1E => "BracketRight",
+        0x1F => "KeyO",
+        0x20 => "KeyU",
+        0x21 => "BracketLeft",
+        0x22 => "KeyI",
+        0x23 => "KeyP",
+        RETURN_CODE => "Enter",
+        0x25 => "KeyL",
+        0x26 => "KeyJ",
+        0x27 => "Quote",
+        0x28 => "KeyK",
+        0x29 => "Semicolon",
+        0x2A => "Backslash",
+        0x2B => "Comma",
+        0x2C => "Slash",
+        0x2D => "KeyN",
+        0x2E => "KeyM",
+        0x2F => "Period",
+        TAB_CODE => "Tab",
+        SPACE_CODE => "Space",
+        0x32 => "Backquote",
+        DELETE_CODE => "Backspace",
+        ESCAPE_CODE => "Escape",
+        CAPS_LOCK_CODE => "CapsLock",
+        0x40 => "F17",
+        0x41 => "NumpadDecimal",
+        0x43 => "NumpadMultiply",
+        0x45 => "NumpadAdd",
+        0x46 => "PrintScreen",
+        0x47 => "NumLock",
+        0x48 => "AudioVolumeUp",
+        0x49 => "AudioVolumeDown",
+        0x4A => "AudioVolumeMute",
+        0x4B => "NumpadDivide",
+        0x4C => "NumpadEnter",
+        0x4E => "NumpadSubtract",
+        0x4F => "F18",
+        0x50 => "F19",
+        0x51 => "NumpadEqual",
+        0x52 => "Numpad0",
+        0x53 => "Numpad1",
+        0x54 => "Numpad2",
+        0x55 => "Numpad3",
+        0x56 => "Numpad4",
+        0x57 => "Numpad5",
+        0x58 => "Numpad6",
+        0x59 => "Numpad7",
+        0x5A => "F20",
+        0x5B => "Numpad8",
+        0x5C => "Numpad9",
+        0x5D => "IntlYen",
+        0x5E => "IntlRo",
+        0x5F => "NumpadComma",
+        0x60 => "F5",
+        0x61 => "F6",
+        0x62 => "F7",
+        0x63 => "F3",
+        0x64 => "F8",
+        0x65 => "F9",
+        0x66 => "Lang2",
+        0x67 => "F11",
+        0x68 => "Lang1",
+        0x69 => "F13",
+        0x6A => "F16",
+        0x6B => "F14",
+        0x6D => "F10",
+        0x6F => "F12",
+        0x71 => "F15",
+        // Help and Insert are the same key on a Mac keyboard, and
+        // `global-hotkey` maps both codes here.
+        0x72 => "Insert",
+        0x73 => "Home",
+        0x74 => "PageUp",
+        FORWARD_DELETE_CODE => "Delete",
+        0x76 => "F4",
+        0x77 => "End",
+        0x78 => "F2",
+        0x79 => "PageDown",
+        0x7A => "F1",
+        0x7B => "ArrowLeft",
+        0x7C => "ArrowRight",
+        0x7D => "ArrowDown",
+        0x7E => "ArrowUp",
+        // Modifiers, the function key, and anything the keyboard reports that has
+        // no position on a Mac ANSI layout land in `None`: no combo worth
+        // registering can end with them.
+        _ => return None,
+    };
+    Some(name)
+}
+
+/// The combo typed just now: modifiers from the event's flag bits, the main key
+/// from its virtual key code. `None` for a bare modifier press, which is a key on
+/// the way to a combo rather than one, and for any key with no name in the
+/// config's syntax.
+fn key_combo(event: &NSEvent, modifiers: NSEventModifierFlags) -> Option<KeyCombo> {
+    Some(KeyCombo {
+        ctrl: modifiers.contains(NSEventModifierFlags::Control),
+        alt: modifiers.contains(NSEventModifierFlags::Option),
+        shift: modifiers.contains(NSEventModifierFlags::Shift),
+        // Command is the modifier `super`/`meta` means on macOS, and it is the one
+        // `global-hotkey` registers as `META`.
+        meta: modifiers.contains(NSEventModifierFlags::Command),
+        key: key_name(event.keyCode())?.to_string(),
+    })
+}
+
+/// Control, Option, Shift, Command, Caps Lock and Fn, either side of the
+/// keyboard: one of these is a key on the way to a combo rather than one that can
+/// never be part of it, which is the difference between waiting quietly and
+/// reporting a dead field.
+fn is_modifier(code: u16) -> bool {
+    matches!(
+        code,
+        COMMAND_CODE
+            | RIGHT_COMMAND_CODE
+            | SHIFT_CODE
+            | RIGHT_SHIFT_CODE
+            | OPTION_CODE
+            | RIGHT_OPTION_CODE
+            | CONTROL_CODE
+            | RIGHT_CONTROL_CODE
+            | FUNCTION_CODE
+            | CAPS_LOCK_CODE
+    )
+}
+
+impl CaptureField {
+    /// A field that can talk back to the app that owns it. The reference is weak:
+    /// the app owns the field, and a strong way back would be a cycle nothing
+    /// breaks - on quit that is a leak rather than a bug, but a needless one all
+    /// the same.
+    fn new(mtm: MainThreadMarker, app: &App) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Weak::new(app));
+        // SAFETY: `initWithFrame:` is the designated initialiser, and the frame is
+        // a placeholder: the stack view sizes and moves the field, and a zero
+        // origin before that is normal.
+        unsafe {
+            msg_send![super(this), initWithFrame: NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(CONTENT_WIDTH, 22.0)
+            )]
+        }
+    }
+
+    /// The bezel of a read-only edit and nothing else about a text field: it is
+    /// not editable, so the only way its text changes is `App::fill_hotkey`. The
+    /// dash is what an unread config shows before the first read answers.
+    fn configure(&self) {
+        self.setBezeled(true);
+        self.setEditable(false);
+        self.setSelectable(false);
+        self.setBezelStyle(NSTextFieldBezelStyle::SquareBezel);
+        self.setToolTip(Some(&ns_str(
+            "Click, then press the combo you want monswitch to answer to.",
+        )));
+        self.setStringValue(&ns_str("\u{2014}"));
+        fixed_width(self, CONTROL_WIDTH);
+        self.setTranslatesAutoresizingMaskIntoConstraints(false);
+    }
+}
+
+impl App {
+    /// One of these, alive for the whole process: `NSApplication` holds its
+    /// delegate weakly, so whoever owns the run loop keeps the reference.
+    fn new(mtm: MainThreadMarker, state: State, show_at_launch: bool) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            state: RefCell::new(state),
+            window: OnceCell::new(),
+            status_item: OnceCell::new(),
+            monitors: OnceCell::new(),
+            current: OnceCell::new(),
+            targets: OnceCell::new(),
+            target_values: RefCell::new(Vec::new()),
+            capture: OnceCell::new(),
+            delay: OnceCell::new(),
+            pre_writes: OnceCell::new(),
+            status: OnceCell::new(),
+            show_at_launch: Cell::new(show_at_launch),
+        });
+        // SAFETY: `init` takes no argument and returns the receiver.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// `applicationDidFinishLaunching:`: build the window and the menu bar item,
+    /// show what the config says, then read the monitors. Both reads are jobs, so
+    /// the window paints before the first one answers.
+    fn build(&self) {
+        let mtm = self.mtm();
+        let ivars = self.ivars();
+
+        let monitors = popup(mtm);
+        // The monitor popup is the one control whose selection means "read
+        // again", so it is the one with an action.
+        // SAFETY: `monitorChanged:` is a method of `App` that takes the popup as
+        // its sender, and the delegate outlives every control in this window.
+        unsafe {
+            monitors.setTarget(Some(self));
+            monitors.setAction(Some(sel!(monitorChanged:)));
+        }
+        let targets = combo_box(mtm);
+        let capture = CaptureField::new(mtm, self);
+        capture.configure();
+        let delay = edit_field(mtm, DELAY_WIDTH, "0-5000");
+        let pre_writes = edit_field(mtm, PRE_WRITES_WIDTH, "e.g. 0xE7=0x01, 0xE8=0x02");
+        let current = value_label(mtm);
+        let status = wrapped_label(mtm, CONTENT_WIDTH);
+
+        let advanced = advanced_box(mtm, &delay, &pre_writes);
+        fixed_width(&advanced, CONTENT_WIDTH);
+
+        let buttons = NSStackView::new(mtm);
+        buttons.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        buttons.setSpacing(FIELD_SPACING);
+        buttons.setAlignment(NSLayoutAttribute::LastBaseline);
+        buttons.setTranslatesAutoresizingMaskIntoConstraints(false);
+        buttons.addArrangedSubview(&push_button(mtm, "Reset", sel!(reset:), self));
+        // Save is the default button: Return in any field except the capture,
+        // which takes the key for itself, means save.
+        let save = push_button(mtm, "Save", sel!(save:), self);
+        save.setKeyEquivalent(&ns_str("\r"));
+        buttons.addArrangedSubview(&save);
+
+        let hint = secondary_label(mtm, "Click the box, press the combo. Esc cancels.");
+        fixed_width(&hint, CONTROL_WIDTH);
+        let switch_hint = secondary_label(mtm, "Switch now is in the menu bar icon\u{2019}s menu.");
+        fixed_width(&switch_hint, CONTENT_WIDTH);
+
+        let stack = NSStackView::new(mtm);
+        stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+        stack.setSpacing(ROW_SPACING);
+        stack.setAlignment(NSLayoutAttribute::Leading);
+        stack.setEdgeInsets(NSEdgeInsets {
+            top: EDGE_INSET,
+            left: EDGE_INSET,
+            bottom: EDGE_INSET,
+            right: EDGE_INSET,
+        });
+        // The window's order, which is the Windows dialog's: pick the panel, see
+        // where it is now, pick where to go, set the key, then the details.
+        stack.addArrangedSubview(&labelled_row(mtm, "Monitor", &monitors));
+        stack.addArrangedSubview(&labelled_row(mtm, "Current input", &current));
+        stack.addArrangedSubview(&labelled_row(mtm, "Target input", &targets));
+        stack.addArrangedSubview(&labelled_row(mtm, "Hotkey", &capture));
+        // No caption, but in the caption row all the same: the hint sits under the
+        // field it is about, not under the field's name.
+        stack.addArrangedSubview(&labelled_row(mtm, "", &hint));
+        stack.addArrangedSubview(&advanced);
+        stack.addArrangedSubview(&switch_hint);
+        stack.addArrangedSubview(&buttons);
+        stack.addArrangedSubview(&status);
+
+        // SAFETY: `initWithContentRect:` is the window's designated initialiser,
+        // the rect is a placeholder until `fittingSize` decides the real one, and
+        // leaving `Resizable` out of the mask is what stops the content being
+        // dragged to a size this layout was not built for.
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(CONTENT_WIDTH, 200.0)),
+                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        // SAFETY: required for any window not owned by a window controller:
+        // without it, closing releases the storage this object holds a `Retained`
+        // to, and the next show would use it.
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setTitle(&ns_str(APP_TITLE));
+        window.setDelegate(Some(ProtocolObject::from_ref(self)));
+        window.setContentView(Some(&stack));
+        // Sized to its content, then parked: the stack knows how tall the status
+        // label needs to be once it has been given a width to wrap at.
+        window.setContentSize(stack.fittingSize());
+        window.center();
+
+        // The menu bar item is not decoration: the window is meant to be closed
+        // most of the time, and without the icon there is no way back into it and
+        // no way out of the process.
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        if let Some(button) = item.button(mtm) {
+            button.setImage(Some(&monitor_icon()));
+            button.setToolTip(Some(&ns_str(APP_TITLE)));
+        } else {
+            // A status item with no button still has its menu, so the app is
+            // usable; that is a line in the log, not a failed start.
+            log("no menu bar button: the icon may be missing");
+        }
+        // Setting the item's menu is what makes a plain click open it: the item
+        // then needs no action of its own, and left and right click behave the
+        // same way.
+        let menu = NSMenu::new(mtm);
+        menu.addItem(&menu_item(
+            mtm,
+            "Settings\u{2026}",
+            ",",
+            sel!(showSettings:),
+            self,
+        ));
+        menu.addItem(&menu_item(mtm, "Switch now", "", sel!(switchNow:), self));
+        // A line over Quit: above it the monitor changes, below it only the
+        // process does.
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&menu_item(mtm, "Quit", "", sel!(quitMonswitch:), self));
+        item.setMenu(Some(&menu));
+
+        let _ = ivars.window.set(window);
+        let _ = ivars.status_item.set(item);
+        let _ = ivars.monitors.set(monitors);
+        let _ = ivars.current.set(current);
+        let _ = ivars.targets.set(targets);
+        let _ = ivars.capture.set(capture);
+        let _ = ivars.delay.set(delay);
+        let _ = ivars.pre_writes.set(pre_writes);
+        let _ = ivars.status.set(status);
+
+        // Every hundred milliseconds for the life of the process: the queue is
+        // empty unless a read is in flight, and a timer restarted per job would be
+        // one more piece of state to get wrong. Added to the common modes so it
+        // also runs while a popup menu is open or the window is being dragged,
+        // which is exactly when a monitor that finally answers should reach the
+        // screen.
+        //
+        // SAFETY: `self` implements `drainJobs:` with the `NSTimer` argument
+        // AppKit passes. The timer retains its target, so the delegate is alive by
+        // the time it fires; the run loop holds the timer.
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                DRAIN_SECONDS,
+                self,
+                sel!(drainJobs:),
+                None,
+                true,
+            )
+        };
+        // SAFETY: the timer and the common-mode string are both live, and this
+        // runs on the thread whose run loop is about to pump.
+        unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+
+        // The receiving half of the single-instance handshake: this is the process
+        // that already holds the lock and the hotkey, and the one being asked to
+        // show itself.
+        let center = NSDistributedNotificationCenter::defaultCenter();
+        // SAFETY: `self` implements `showRequested:` with the argument type AppKit
+        // passes, and the name is the constant the other launch posts.
+        unsafe {
+            center.addObserver_selector_name_object(
+                self,
+                sel!(showRequested:),
+                Some(&ns_str(SHOW_NOTIFICATION)),
+                None,
+            )
+        };
+
+        {
+            let mut state = ivars.state.borrow_mut();
+            self.fill_advanced(&mut state);
+            self.fill_hotkey(&mut state);
+            // The config's own target goes up first: until the read answers the
+            // field shows what is on disk rather than nothing, and a monitor that
+            // never answers leaves a usable window behind. The monitor popup is
+            // left empty on purpose - its entries are what the read is for.
+            self.fill_targets(&mut state);
+            // The status `run` worked out (a missing or broken config, a refused
+            // hotkey) goes up as it stands; only a clean start shows "reading".
+            let pending = if state.status.is_empty() {
+                READING.to_string()
+            } else {
+                std::mem::take(&mut state.status)
+            };
+            self.say(&mut state, pending);
+            self.read_monitors(&state);
+            self.read_targets(&state);
+        }
+
+        // Hidden unless the config needs the user or the hotkey would not take.
+        if ivars.show_at_launch.get() {
+            self.show_window();
+        }
+    }
+
+    /// Drop the "reading" placeholder and nothing else. Both the stored line and
+    /// the label have to go: the string is what a later `say` compares against, and
+    /// the label is what the user is looking at, so clearing one without the other
+    /// leaves a window that says "reading" after the monitor answered. An error the
+    /// user has not read yet is not this text, so it stays.
+    fn clear_reading(&self, state: &mut State) {
+        if state.status == READING {
+            self.say(state, String::new());
+        }
+    }
+
+    /// Put `text` in the status line and keep it as the window's state.
+    fn say(&self, state: &mut State, text: impl Into<String>) {
+        state.status = text.into();
+        if let Some(label) = self.ivars().status.get() {
+            label.setStringValue(&NSString::from_str(&state.status));
+        }
+    }
+
+    /// Bring the window up and take the foreground so the capture field can be
+    /// clicked straight away. An accessory app never becomes front on its own, so
+    /// without the activation the window appears behind whatever the user was
+    /// already looking at.
+    fn show_window(&self) {
+        let Some(window) = self.ivars().window.get() else {
+            return;
+        };
+        window.makeKeyAndOrderFront(None);
+        // Deprecated in macOS 14 in favour of `activate`, which does not exist
+        // before it: this is the one call that works on every release the binary
+        // runs on.
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+        // Reading again on show is the difference between a window that reflects
+        // the desk and one that remembers it: the usual reason to open it is that
+        // something was just plugged in or switched.
+        let state = self.ivars().state.borrow();
+        self.read_monitors(&state);
+        self.read_targets(&state);
+    }
+
+    /// Put the window away. The hotkey is re-registered on the way out rather than
+    /// left to whatever closing does to the focus: if the capture field still had
+    /// it, the combo is unregistered, and a menu bar app whose hotkey died because
+    /// somebody clicked the close button is the exact failure this design is not
+    /// allowed to have. `resume` is a no-op when the combo is already live.
+    fn hide(&self, window: &NSWindow) {
+        let mut state = self.ivars().state.borrow_mut();
+        if let Err(e) = state.hotkeys.resume() {
+            let text = e.to_string();
+            self.say(&mut state, text);
+        }
+        window.orderOut(None);
+    }
+
+    /// Fill the monitor popup, selecting the panel the config names.
+    fn fill_monitors(&self, state: &mut State) {
+        // A `monitor` that matches nothing on the wire (that panel is switched
+        // off) still has to survive a Save, so it gets an entry of its own rather
+        // than being replaced by whatever happens to be connected.
+        if let Some(pattern) = state.cfg.monitor.as_deref()
+            && !state.displays.iter().any(|d| matches_pattern(pattern, d))
+        {
+            state.displays.push(ddc::DisplayEntry {
+                label: format!("{pattern} (not connected)"),
+                pattern: pattern.to_string(),
+            });
+        }
+
+        let Some(popup) = self.ivars().monitors.get() else {
+            return;
+        };
+        popup.removeAllItems();
+        for entry in &state.displays {
+            popup.addItemWithTitle(&ns_str(&entry.label));
+        }
+        // Selecting programmatically sends no action, so pre-selecting cannot be
+        // mistaken for a choice: `monitor` stays as the file has it until the user
+        // picks something.
+        let selected = state
+            .cfg
+            .monitor
+            .as_deref()
+            .and_then(|pattern| {
+                state
+                    .displays
+                    .iter()
+                    .position(|d| matches_pattern(pattern, d))
+            })
+            // With one panel, show it: "whichever single monitor is there" means
+            // this one today.
+            .or_else(|| (state.displays.len() == 1).then_some(0));
+        if let Some(index) = selected {
+            popup.selectItemAtIndex(index as isize);
+        }
+    }
+
+    /// The current input as text, and the input list the monitor declared.
+    fn fill_targets(&self, state: &mut State) {
+        if let Some(label) = self.ivars().current.get() {
+            let current = match state.targets.current {
+                Some(value) => vesa::describe(value),
+                // A panel that will not say which input it is on is a normal
+                // panel, not a failed read.
+                None => "unknown".to_string(),
+            };
+            label.setStringValue(&ns_str(&current));
+        }
+
+        let target = state.cfg.target_input;
+        let mut values: Vec<u16> = state.targets.values.iter().map(|v| *v as u16).collect();
+        // A panel whose capability string declares no inputs gets the MCCS values
+        // `vesa` names, so the common ports are still one click away. The field is
+        // editable, so unlike a popup this list is a convenience and not a ceiling:
+        // anything else the panel answers to can still be typed in.
+        if values.is_empty() {
+            values = (1..=0x1B)
+                .filter(|value| vesa::label(*value as u8).is_some())
+                .collect();
+        }
+        // The saved value stays pickable even when the monitor does not list it,
+        // or opening the window would look like it had been changed.
+        if !values.contains(&target) {
+            values.push(target);
+        }
+
+        let Some(combo) = self.ivars().targets.get() else {
+            return;
+        };
+        // The list and the value map are replaced together, and the map is stored
+        // before the items are added: Save reads the selected index against it, so
+        // the two must never be a rebuild apart.
+        *self.ivars().target_values.borrow_mut() = values.clone();
+        combo.removeAllItems();
+        for value in &values {
+            // SAFETY: `addItemWithObjectValue:` retains the string it is given and
+            // only ever reads it as the item's text; the combo owns its items from
+            // here on, so the temporary `NSString` can go at the end of this loop.
+            unsafe { combo.addItemWithObjectValue(&ns_str(&vesa::describe(*value))) };
+        }
+        // No action is sent by this either: `target_input` changes when Save reads
+        // the field, not when the list is rebuilt. Selecting also puts the item's
+        // text in the editable part, which is what the user sees as the current
+        // setting.
+        if let Some(index) = values.iter().position(|value| *value == target) {
+            combo.selectItemAtIndex(index as isize);
+        }
+    }
+
+    /// The hotkey field: the captured combo if there is one, the config's
+    /// otherwise, in the short `⌃⌥⇧M` form the eye can check.
+    fn fill_hotkey(&self, state: &mut State) {
+        let shown = match &state.capture {
+            Some(combo) => combo.display(),
+            None => combo_text(&state.cfg.hotkey),
+        };
+        if let Some(field) = self.ivars().capture.get() {
+            field.setStringValue(&ns_str(&shown));
+        }
+    }
+
+    /// The two Advanced fields, straight from the config.
+    fn fill_advanced(&self, state: &mut State) {
+        if let Some(field) = self.ivars().delay.get() {
+            field.setStringValue(&ns_str(&state.cfg.delay_ms.to_string()));
+        }
+        if let Some(field) = self.ivars().pre_writes.get() {
+            let pre = config::format_pre_writes(&state.cfg.pre_writes);
+            field.setStringValue(&ns_str(&pre));
+        }
+    }
+
+    /// The monitor popup's items, off the main thread.
+    fn read_monitors(&self, state: &State) {
+        self.spawn_job(state, || {
+            JobResult::DisplayList(ddc::list_displays().map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    /// The selected monitor's current input and declared input list.
+    fn read_targets(&self, state: &State) {
+        let pattern = state.cfg.monitor.clone();
+        self.spawn_job(state, move || {
+            JobResult::Targets(ddc::read_targets(pattern.as_deref()).map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    /// "Switch now": the menu's job is to start it, the worker's to write the
+    /// monitor. `delay_ms` is deliberately not waited here - that grace period
+    /// exists for the hotkey, whose keys are still down when it fires.
+    fn switch_now(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        let cfg = state.saved_cfg.clone();
+        // The same refusal Save and the CLI apply: 0 is the template's "unset", and
+        // on some panels writing 0 to Input Select means no source at all.
+        if cfg.target_input == 0 {
+            self.say(
+                &mut state,
+                "target_input is 0: pick the input the other machine uses",
+            );
+            return;
+        }
+        self.say(
+            &mut state,
+            format!("switching to {}", vesa::describe(cfg.target_input)),
+        );
+        self.spawn_job(&state, move || {
+            JobResult::Applied(ddc::apply(&cfg).map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    /// Write the controls to the config file, then put the captured combo on the
+    /// wire - or put both back. The file and the live registration must never
+    /// disagree: the worker that handles a press re-reads the file, so a config
+    /// saved with a hotkey that was refused would switch to a target the user never
+    /// agreed to.
+    fn save(&self) {
+        // Take the keyboard away first, for two reasons. `stringValue` is what the
+        // control holds, not what is sitting in an open field editor, so a
+        // Return-to-Save with the delay half-edited would save the old number; and
+        // resigning ends a capture, which is what clicking Save does on Windows too.
+        // It happens before `State` is borrowed because resigning re-enters this
+        // object (`CaptureField::resign_first_responder`), and a borrow held across
+        // it would be a re-entrant one.
+        if let Some(window) = self.ivars().window.get() {
+            window.makeFirstResponder(None);
+        }
+        let mut state = self.ivars().state.borrow_mut();
+        let hotkey = match &state.capture {
+            Some(combo) => combo.spec(),
+            None => state.cfg.hotkey.clone(),
+        };
+        // What is in the field wins over what is selected: the control is editable
+        // precisely so a panel that does not declare its inputs can still be
+        // configured. A picked item leaves its own label there, and the number
+        // always leads a label ("0x11 HDMI-1"), so the leading token is the value
+        // whether it was chosen or typed - the same rule the Windows combo uses.
+        let typed = self
+            .ivars()
+            .targets
+            .get()
+            .map_or_else(String::new, |combo| combo.stringValue().to_string());
+        let target = match parse_num(typed.split_whitespace().next().unwrap_or("")) {
+            Ok(value) => value,
+            // Not a number: so it is a label typed or left without its number, or
+            // empty. An item's position in the list is the other way to a value.
+            Err(_) => {
+                let index = self
+                    .ivars()
+                    .targets
+                    .get()
+                    .map_or(-1, |combo| combo.indexOfSelectedItem());
+                match self.ivars().target_values.borrow().get(index as usize) {
+                    Some(value) => *value,
+                    None => {
+                        self.say(&mut state, "target input: a VCP 0x60 value, 0x11 or 17");
+                        return;
+                    }
+                }
+            }
+        };
+        // 0 is the template's "not set yet"; the CLI refuses to switch with it, and
+        // on some panels writing 0 to Input Select means no source at all.
+        if target == 0 {
+            self.say(&mut state, "0 means unset: pick the input to switch to");
+            return;
+        }
+        let delay = match field_text(self.ivars().delay.get()).parse::<u64>() {
+            Ok(value) if value <= DELAY_MAX => value,
+            Ok(value) => {
+                self.say(
+                    &mut state,
+                    format!("delay must be 0-{DELAY_MAX} ms, not {value}"),
+                );
+                return;
+            }
+            Err(_) => {
+                self.say(&mut state, format!("delay must be 0-{DELAY_MAX} ms"));
+                return;
+            }
+        };
+        let pre_writes = match config::parse_pre_writes(&field_text(self.ivars().pre_writes.get()))
+        {
+            // The message names the token that did not parse.
+            Ok(writes) => writes,
+            Err(e) => {
+                self.say(&mut state, format!("pre-writes: {e}"));
+                return;
+            }
+        };
+
+        let next = Config {
+            hotkey,
+            target_input: target,
+            monitor: state.cfg.monitor.clone(),
+            delay_ms: delay,
+            pre_writes,
+        };
+        let path = config::config_path();
+        if let Err(e) = config::save(&next) {
+            self.say(
+                &mut state,
+                format!("could not write {}: {e}", path.display()),
+            );
+            return;
+        }
+
+        match state.hotkeys.apply(&next.hotkey) {
+            Ok(()) => {
+                let shown = combo_text(&next.hotkey);
+                state.saved_cfg = next.clone();
+                state.cfg = next;
+                state.capture = None;
+                self.fill_hotkey(&mut state);
+                self.say(
+                    &mut state,
+                    format!("{shown} switches to {}", vesa::describe(target)),
+                );
+                log(&format!("saved: {shown} -> {}", vesa::describe(target)));
+            }
+            Err(e) => {
+                // `apply` has already put the previous combo back on the wire; the
+                // file follows it, so what is on disk describes what is live.
+                state.cfg = state.saved_cfg.clone();
+                state.capture = None;
+                self.fill_hotkey(&mut state);
+                if let Err(rollback) = config::save(&state.saved_cfg) {
+                    // Now they genuinely do disagree, and the user has to be told
+                    // which one to fix by hand.
+                    self.say(
+                        &mut state,
+                        format!(
+                            "{e}; and {} could not be put back: {rollback}",
+                            path.display()
+                        ),
+                    );
+                } else {
+                    self.say(&mut state, format!("not saved: {e}"));
+                }
+            }
+        }
+    }
+
+    /// The Reset confirmation: the same question the Windows dialog asks, in an
+    /// alert because a menu bar app has no sheet to attach one to. `false` for
+    /// Cancel and for any other way out, which is the same answer.
+    fn ask_reset(&self) -> bool {
+        let alert = NSAlert::new(self.mtm());
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&ns_str("Reset monswitch to its default settings?"));
+        alert.setInformativeText(&ns_str("Your current config is replaced."));
+        alert.addButtonWithTitle(&ns_str("Reset"));
+        alert.addButtonWithTitle(&ns_str("Cancel"));
+        // Buttons are reported by the order they were added in, not the order they
+        // appear in, so the first one added is the one to test for.
+        alert.runModal() == NSAlertFirstButtonReturn
+    }
+
+    /// Rewrite the shipped template and read it back: the way out of a
+    /// hand-corrupted file without leaving the app.
+    fn reset(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        let path = config::config_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&path, config::template()) {
+            let text = format!("could not write {}: {e}", path.display());
+            self.say(&mut state, text);
+            return;
+        }
+        let fresh = match config::load_status() {
+            LoadStatus::Ok(cfg) => cfg,
+            // The template went through a moment ago, so this is a filesystem or a
+            // permissions problem, and the path is the useful part of the message.
+            LoadStatus::Missing(at) => {
+                let text = format!("{} vanished as it was written", at.display());
+                self.say(&mut state, text);
+                return;
+            }
+            LoadStatus::Invalid(at, msg) => {
+                let text = format!("{}: {msg}", at.display());
+                self.say(&mut state, text);
+                return;
+            }
+        };
+        state.cfg = fresh.clone();
+        state.saved_cfg = fresh.clone();
+        state.capture = None;
+        self.fill_hotkey(&mut state);
+        self.fill_advanced(&mut state);
+        self.fill_monitors(&mut state);
+        self.fill_targets(&mut state);
+        // The template's combo is now the one the file names. If another app owns
+        // those keys the template stays on disk - that is what a reset is for - but
+        // the status line says the key is not live yet.
+        if let Err(e) = state.hotkeys.apply(&fresh.hotkey) {
+            let text = format!("reset, but the hotkey is not live: {e}");
+            self.say(&mut state, text);
+            return;
+        }
+        let shown = combo_text(&fresh.hotkey);
+        self.say(&mut state, format!("reset to defaults; {shown} is live"));
+        log("reset the config to the template");
+        // The template names a monitor, so the input list has to be read again.
+        self.read_targets(&state);
+    }
+
+    // ---- capture, driven by `CaptureField` -------------------------------
+
+    /// The field has the keyboard: the live combo is unregistered so that its own
+    /// keys can reach the field at all.
+    fn capture_began(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        state.hotkeys.suspend();
+        self.say(
+            &mut state,
+            "press the combo, or Esc to keep the current one",
+        );
+    }
+
+    /// The field has let go of the keyboard, by any route.
+    fn capture_ended(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        if let Err(e) = state.hotkeys.resume() {
+            let text = e.to_string();
+            self.say(&mut state, text);
+        }
+    }
+
+    /// Esc: forget the captured combo and show the one that is saved.
+    fn capture_cancelled(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        state.capture = None;
+        self.fill_hotkey(&mut state);
+    }
+
+    /// A usable combo: the config's own syntax goes into `capture`, the short form
+    /// into the field, because what is shown is not what gets saved.
+    fn capture_recorded(&self, combo: KeyCombo) {
+        let mut state = self.ivars().state.borrow_mut();
+        let shown = combo.display();
+        state.capture = Some(combo);
+        self.fill_hotkey(&mut state);
+        self.say(&mut state, format!("{shown} - press Save to apply"));
+    }
+
+    fn capture_needs_modifier(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        self.say(&mut state, "add Control, Option, Shift or Command to it");
+    }
+
+    fn capture_unknown_key(&self) {
+        let mut state = self.ivars().state.borrow_mut();
+        self.say(
+            &mut state,
+            "that key has no name in a combo: use a letter, a digit, F1-F24 or an arrow",
+        );
+    }
+
+    /// Run `work` on its own thread and leave the result in the queue the drain
+    /// timer reads.
+    ///
+    /// A thread per request rather than a queue worker: two reads legitimately
+    /// overlap when the window opens, and a panel that has stopped answering must
+    /// not be able to stall the other one. The result is queued before the thread
+    /// exits, so the timer can never see a job whose payload is not there yet.
+    fn spawn_job(&self, state: &State, work: impl FnOnce() -> JobResult + Send + 'static) {
+        let jobs = Arc::clone(&state.jobs);
+        std::thread::spawn(move || {
+            let result = work();
+            jobs.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(result);
+        });
+    }
+}
+
+// ---- control builders ----------------------------------------------------
+
+/// The input to switch to: AppKit's editable combo, so the list the monitor
+/// declared is a starting point rather than the whole range a panel answers to -
+/// the same deal the Windows `CBS_DROPDOWN` gives. The value map behind the items
+/// is in `Ivars::target_values`, because an `NSComboBox` item is a string with no
+/// tag to hang a number on.
+fn combo_box(mtm: MainThreadMarker) -> Retained<NSComboBox> {
+    let combo = NSComboBox::new(mtm);
+    combo.setEditable(true);
+    combo.setSelectable(true);
+    // Completion is what turns a field you are typing a number into into a field
+    // that fights you: "0x" is a prefix of every item. The list is there to be
+    // opened, not to guess.
+    combo.setCompletes(false);
+    // Long input lists (a KVM reports a dozen) get a scroll view instead of a
+    // window-taller menu; 10 is what fits the space the row has.
+    combo.setNumberOfVisibleItems(10);
+    combo.setPlaceholderString(Some(&ns_str("0x11 or 17")));
+    combo.setToolTip(Some(&ns_str(
+        "Pick from the list, or type a VCP 0x60 value.",
+    )));
+    fixed_width(&combo, CONTROL_WIDTH);
+    combo.setTranslatesAutoresizingMaskIntoConstraints(false);
+    combo
+}
+
+/// A popup that picks one of a list, at the width every wide control shares.
+fn popup(mtm: MainThreadMarker) -> Retained<NSPopUpButton> {
+    let popup = NSPopUpButton::new(mtm);
+    popup.setMenu(Some(&NSMenu::new(mtm)));
+    fixed_width(&popup, CONTROL_WIDTH);
+    popup.setTranslatesAutoresizingMaskIntoConstraints(false);
+    popup
+}
+
+/// An editable, bezeled field of a fixed width, whose placeholder spells out the
+/// format the way the Windows dialog's hint text does.
+fn edit_field(mtm: MainThreadMarker, width: f64, placeholder: &str) -> Retained<NSTextField> {
+    let field = NSTextField::new(mtm);
+    field.setBezeled(true);
+    field.setEditable(true);
+    field.setSelectable(true);
+    field.setPlaceholderString(Some(&ns_str(placeholder)));
+    fixed_width(&field, width);
+    field.setTranslatesAutoresizingMaskIntoConstraints(false);
+    field
+}
+
+/// The label half of a row, in a fixed column so the controls after it line up.
+fn caption(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&ns_str(text), mtm);
+    fixed_width(&label, CAPTION_WIDTH);
+    label.setTranslatesAutoresizingMaskIntoConstraints(false);
+    label
+}
+
+/// A label that shows a value the code owns: the current input.
+fn value_label(mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&ns_str("-"), mtm);
+    label.setTranslatesAutoresizingMaskIntoConstraints(false);
+    label
+}
+
+/// A label in the secondary colour and the small font: the two hints.
+fn secondary_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&ns_str(text), mtm);
+    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    label.setFont(Some(&NSFont::systemFontOfSize(SMALL_FONT)));
+    label.setTranslatesAutoresizingMaskIntoConstraints(false);
+    label
+}
+
+/// The status line: wrapped text at `width`, in the secondary colour, in a block
+/// three lines tall. Config parse errors are whole serde sentences and the user has
+/// to be able to read the key it names, so the room is reserved rather than fitted -
+/// the same three lines the Windows dialog gives it, and the reason the window can
+/// stay one size. Longer messages are clipped by the cell, as they are on
+/// Windows.
+fn wrapped_label(mtm: MainThreadMarker, width: f64) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&ns_str(""), mtm);
+    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    label.setFont(Some(&NSFont::systemFontOfSize(SMALL_FONT)));
+    // Zero lines means "as many as it takes", and it is what turns the cell's line
+    // breaking from truncating to wrapping.
+    label.setMaximumNumberOfLines(0);
+    // The width to wrap at: without it the field's own width is the whole string on
+    // one line, and the window would be as wide as a serde message.
+    label.setPreferredMaxLayoutWidth(width);
+    label.setTranslatesAutoresizingMaskIntoConstraints(false);
+    label.addConstraint(&label.widthAnchor().constraintEqualToConstant(width));
+    // Exactly, not at least: the window cannot resize, so a block that wanted to
+    // grow would have to take the space from the controls above it. A message that
+    // needs a fourth line is clipped by the cell instead, which is what the Windows
+    // status static does with the same three lines.
+    label.addConstraint(&label.heightAnchor().constraintEqualToConstant(STATUS_BLOCK));
+    label
+}
+
+/// A row of "caption - control", which is how the Windows template lays every
+/// labelled field out.
+fn labelled_row(mtm: MainThreadMarker, text: &str, control: &NSView) -> Retained<NSStackView> {
+    let row = NSStackView::new(mtm);
+    row.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    row.setSpacing(CAPTION_GAP);
+    row.setAlignment(NSLayoutAttribute::LastBaseline);
+    row.setTranslatesAutoresizingMaskIntoConstraints(false);
+    row.addArrangedSubview(&caption(text, mtm));
+    row.addArrangedSubview(control);
+    row
+}
+
+/// The Advanced box: the delay and the pre-write list, each on its own labelled
+/// row, inside the titled rule the Windows dialog draws with its group box.
+fn advanced_box(
+    mtm: MainThreadMarker,
+    delay: &NSTextField,
+    pre_writes: &NSTextField,
+) -> Retained<NSBox> {
+    let group = NSBox::new(mtm);
+    group.setTranslatesAutoresizingMaskIntoConstraints(false);
+    group.setTitle(&ns_str("Advanced"));
+    group.setBoxType(NSBoxType::Primary);
+
+    let inner = NSStackView::new(mtm);
+    inner.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    inner.setSpacing(FIELD_SPACING);
+    inner.setAlignment(NSLayoutAttribute::Leading);
+    // The box hands its content view a frame, so the padding that keeps the rows
+    // off the rule is the stack's own edge insets.
+    inner.setEdgeInsets(NSEdgeInsets {
+        top: 0.0,
+        left: BOX_INSET,
+        bottom: BOX_INSET,
+        right: BOX_INSET,
+    });
+    inner.addArrangedSubview(&labelled_row(mtm, "Delay (ms)", delay));
+    inner.addArrangedSubview(&labelled_row(mtm, "Pre-writes", pre_writes));
+    group.setContentView(Some(&inner));
+    // A box has no intrinsic size, so it is told what its content needs plus the
+    // title band AppKit reserves but does not report.
+    let height = inner.fittingSize().height + BOX_TITLE_BAND;
+    group.addConstraint(&group.heightAnchor().constraintEqualToConstant(height));
+    group
+}
+
+/// A push button wired to `action` on the app delegate.
+fn push_button(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Sel,
+    target: &App,
+) -> Retained<NSButton> {
+    let button = NSButton::new(mtm);
+    button.setTitle(&ns_str(title));
+    button.setBezelStyle(NSBezelStyle::Push);
+    button.setTranslatesAutoresizingMaskIntoConstraints(false);
+    // SAFETY: `action` is a selector `App` implements with a single sender
+    // argument, and the target outlives the button: `run` holds the delegate for
+    // the life of the run loop, and AppKit does not retain a control's target.
+    unsafe {
+        button.setTarget(Some(target));
+        button.setAction(Some(action));
+    }
+    button
+}
+
+/// A menu item wired to `action` on the app delegate. `key` is the character half
+/// of the shortcut, and Command is the modifier a key equivalent carries by
+/// default.
+fn menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    key: &str,
+    action: Sel,
+    target: &App,
+) -> Retained<NSMenuItem> {
+    let item = NSMenuItem::new(mtm);
+    item.setTitle(&ns_str(title));
+    if !key.is_empty() {
+        item.setKeyEquivalent(&ns_str(key));
+    }
+    // SAFETY: as for the buttons - `App` implements `action`, and `run` holds the
+    // delegate for as long as the menu exists.
+    unsafe {
+        item.setTarget(Some(target));
+        item.setAction(Some(action));
+    }
+    item
+}
+
+/// Pin a view's width, so the layout has one number to lay out against instead of
+/// whatever the longest monitor name happens to be.
+fn fixed_width(view: &NSView, width: f64) {
+    view.addConstraint(&view.widthAnchor().constraintEqualToConstant(width));
+}
+
+/// The menu bar glyph: a monitor. Drawn rather than shipped as a resource, so
+/// there is one fewer file to keep in step with the app, and `setTemplate` is what
+/// makes the menu bar invert it for dark mode.
+fn monitor_icon() -> Retained<NSImage> {
+    let image = NSImage::new();
+    // `NSImage::new` starts empty; the size has to be there before `lockFocus`,
+    // because that is what decides the resolution of the representation it makes.
+    image.setSize(NSSize::new(ICON_SIZE, ICON_SIZE));
+    // What is drawn is a shape in the current colour: for a template image the
+    // menu bar keeps only the coverage, so black here means "the bar's own text
+    // colour", whatever that turns out to be. `lockFocus` is deprecated in favour
+    // of a drawing handler, which would need a block-FFI dependency for one glyph.
+    #[allow(deprecated)]
+    image.lockFocus();
+    NSColor::blackColor().set();
+    let screen = NSRect::new(NSPoint::new(1.5, 5.5), NSSize::new(ICON_SIZE - 3.0, 10.0));
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(screen, 2.0, 2.0);
+    // The stand: a neck from the bottom of the screen and a foot under it.
+    let middle = ICON_SIZE / 2.0;
+    path.moveToPoint(NSPoint::new(middle, 5.5));
+    path.lineToPoint(NSPoint::new(middle, 2.5));
+    path.moveToPoint(NSPoint::new(middle - 3.5, 2.0));
+    path.lineToPoint(NSPoint::new(middle + 3.5, 2.0));
+    path.setLineWidth(1.25);
+    path.stroke();
+    #[allow(deprecated)]
+    image.unlockFocus();
+    image.setTemplate(true);
+    image
+}
+
+/// The text of one of the two Advanced fields. A field that is not there yet has
+/// not been filled either, so an empty string is the honest answer: it fails the
+/// same validation a bad value does.
+fn field_text(field: Option<&Retained<NSTextField>>) -> String {
+    field.map_or_else(String::new, |field| field.stringValue().to_string())
+}
+
+/// `&str` as an owning `NSString`. Every control here is built from Rust text of
+/// some length, so the borrowed-literal form is not the one that fits.
+fn ns_str(text: &str) -> Retained<NSString> {
+    NSString::from_str(text)
+}
+
+/// A hotkey spec as the user reads it, falling back to the raw text when the file
+/// holds something this parser refuses: the field has to show what is really saved,
+/// not a cleaned-up lie.
+fn combo_text(spec: &str) -> String {
+    KeyCombo::parse(spec)
+        .map(|combo| combo.display())
+        .unwrap_or_else(|_| spec.to_string())
+}
+
+/// Does a config `monitor` pattern select this enumerated display? The same test
+/// `ddc::find_monitor` uses: the pattern it generated itself, or a
+/// case-insensitive substring of what the panel calls itself.
+fn matches_pattern(pattern: &str, entry: &ddc::DisplayEntry) -> bool {
+    entry.pattern == pattern || entry.label.to_lowercase().contains(&pattern.to_lowercase())
+}
+
+// ---- process entry -------------------------------------------------------
+
+/// The window, the menu bar item and the run loop. Returns when the user quits
+/// from the menu, or straight away if another monswitch is already running.
+pub fn run() -> Result<()> {
+    // AppKit is main-thread only, and the thread `main` starts on is that thread.
+    // Any other answer is a bug in how this was called.
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| anyhow!("the settings window must run on the main thread"))?;
+    let app = NSApplication::sharedApplication(mtm);
+    // No Dock tile and no application menu: this is a hotkey with a settings
+    // window, and the menu bar item is how it is reached. A Regular app would take
+    // a Dock slot the user never asked for and put a second, emptier menu in the
+    // bar. Set before anything can appear, including the error alert below, so no
+    // path through this function shows a Dock icon.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    // Before anything visible: a second copy would register the same hotkey, fail,
+    // and leave a phantom process beside the one that works.
+    if !single_instance() {
+        log("another monswitch is running; asked it to show its window");
+        ask_running_instance_to_show();
+        return Ok(());
+    }
+
+    // No manager means no hotkey ever, which is no app at all: this is the one
+    // startup failure that cannot be reported in a status line, because there
+    // would be nothing left to show it in.
+    let mut hotkeys = match hotkey::HotkeyController::new() {
+        Ok(controller) => controller,
+        Err(e) => {
+            return startup_error(mtm, &format!("could not take over the hotkey keys: {e:#}"));
+        }
+    };
+    let (cfg, mut status, mut show) = match config::load_status() {
+        LoadStatus::Ok(cfg) => (cfg, String::new(), false),
+        // Neither of these has a usable combo, so the hotkey is left unregistered
+        // rather than failing startup: the window is the fix.
+        LoadStatus::Missing(path) => (
+            Config::default(),
+            format!(
+                "no config at {} yet - pick an input and press Save",
+                path.display()
+            ),
+            true,
+        ),
+        // The serde message already names the key that broke.
+        LoadStatus::Invalid(path, msg) => (
+            Config::default(),
+            format!("{}: {msg}", path.display()),
+            true,
+        ),
+    };
+    // The template ships `target_input = 0x00`, which the CLI refuses to switch
+    // with. Grabbing a global hotkey for a config that cannot do anything is worse
+    // than showing the window and saying why.
+    if status.is_empty() && cfg.target_input == 0 {
+        status = "target_input is 0: pick the input the other machine uses".to_string();
+        show = true;
+    }
+    // Registering is for a config that parsed and has a target; anything else has
+    // nothing for the key to do.
+    if status.is_empty()
+        && let Err(e) = hotkeys.apply(&cfg.hotkey)
+    {
+        status = e.to_string();
+        show = true;
+    }
+    let saved_cfg = cfg.clone();
+    if status.is_empty() {
+        log(&format!("monswitch running; hotkey = {}", cfg.hotkey));
+    }
+
+    let state = State {
+        hotkeys,
+        cfg,
+        saved_cfg,
+        status,
+        displays: Vec::new(),
+        targets: ddc::Targets::default(),
+        capture: None,
+        jobs: Arc::new(Mutex::new(Vec::new())),
+    };
+    let delegate = App::new(mtm, state, show);
+    // `setDelegate` is a weak reference, so this local is what keeps the window,
+    // the menu bar item and the hotkey alive: `run` does not return until the loop
+    // ends, and the ivars go with it.
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+    // Only the menu's Quit gets here, through `terminate:`.
+    Ok(())
+}
+
+/// True when this process holds the one-instance lock, which it keeps until it
+/// exits: the descriptor is deliberately leaked, because closing it while running
+/// would let a second copy start beside it.
+fn single_instance() -> bool {
+    let dir = config::config_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        // A config directory that cannot be made is a real problem, but it is one
+        // the status line reports when Save fails, not a reason to refuse to run.
+        log(&format!("could not create {}: {e}", dir.display()));
+        return true;
+    }
+    let path = dir.join("lock");
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            log(&format!("could not open {}: {e}", path.display()));
+            return true;
+        }
+    };
+    // SAFETY: `fd` is a live descriptor and the operation is a non-blocking
+    // exclusive lock, which cannot leave this process waiting.
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+        std::mem::forget(file);
+        return true;
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(EWOULDBLOCK) {
+        return false;
+    }
+    // A lock refused for some other reason (a read-only volume, permissions) is a
+    // lock that could not be read: running anyway beats refusing to start over it,
+    // which is the same call the Windows named mutex makes.
+    log(&format!("could not lock {}: {error}", path.display()));
+    true
+}
+
+/// Tell the running instance to show its window. Distributed rather than a socket
+/// or a Mach port because it needs no listening side, is already scoped to this
+/// user's login session, and arrives on the observer's main thread.
+fn ask_running_instance_to_show() {
+    let center = NSDistributedNotificationCenter::defaultCenter();
+    // Delivered synchronously on purpose: this process exits the moment the post
+    // returns, and an ordinary distributed post is queued and would go with it.
+    // SAFETY: the name is ours, and there is no object or user info to type.
+    unsafe {
+        center.postNotificationName_object_userInfo_deliverImmediately(
+            &ns_str(SHOW_NOTIFICATION),
+            None,
+            None,
+            true,
+        )
+    };
+}
+
+/// A start that cannot go on, said where a `.app` launched from Finder can be
+/// heard: it has no console and its stderr reaches nobody, so the user would be
+/// left staring at the absence of a menu bar icon.
+fn startup_error(mtm: MainThreadMarker, text: &str) -> Result<()> {
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    // An accessory app is not front, and an alert behind the user's window is an
+    // alert nobody sees.
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Critical);
+    alert.setMessageText(&ns_str(APP_TITLE));
+    alert.setInformativeText(&ns_str(text));
+    alert.addButtonWithTitle(&ns_str("OK"));
+    alert.runModal();
+    log(&format!("startup failed: {text}"));
+    Err(anyhow!(text.to_string()))
+}

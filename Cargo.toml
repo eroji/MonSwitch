@@ -12,10 +12,11 @@ toml = "1"
 
 # The windowing and DDC crates are gated to the two OSes this binary supports,
 # not because main.rs is conditional but because Cargo builds every dependency
-# for the library target too: ungated, `cargo test --lib` on Linux has to compile
-# tao -> winit -> libdbus-sys, which needs dbus/GTK headers no CI image has. The
-# pure logic in src/lib.rs uses none of them, so gating keeps the lib testable
-# anywhere while the binary is unchanged where it actually runs.
+# for the library target too: ungated, a host with neither API has to compile a
+# monitor backend and a hotkey backend it cannot use, and the failure there is a
+# missing system header rather than a missing feature. The pure logic in src/lib.rs
+# uses none of them, so gating keeps the lib testable anywhere while the binary is
+# unchanged where it actually runs.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # Only the backends we want: WinAPI on Windows, IOAVService on macOS.
 # (The default "nvapi" backend would list the same monitor a second time on NVIDIA cards.)
@@ -23,9 +24,67 @@ ddc-hi = { version = "0.4.1", default-features = false, features = ["ddc-winapi"
 global-hotkey = "0.11"
 
 # macOS only from here on: Windows got a native dialog with its own message pump,
-# so nothing on that side links an event loop any more.
+# so nothing on that side links an event loop any more. The settings window and
+# the menu bar item are AppKit directly for the same reason they are Win32
+# directly on Windows - no wrapper crate between the controls and the OS, and no
+# second event loop to keep in step with the hotkey manager's.
+#
+# `default-features = false` everywhere: the AppKit crate's default feature set
+# is every header in the framework, and each one costs compile time on a crate
+# we only use a dozen classes from. The lists below are those classes plus what
+# their own `Cargo.toml` says they need to compile.
 [target.'cfg(target_os = "macos")'.dependencies]
-tao = "0.38"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    # Geometry types (`NSRect`, `CGFloat`) come from Core Foundation when this is
+    # on, which is what the layout and drawing calls below are typed against.
+    "objc2-core-foundation",
+    "NSAlert",
+    "NSApplication",
+    "NSBezierPath",
+    "NSBox",
+    "NSButton",
+    "NSButtonCell",
+    "NSColor",
+    "NSComboBox",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSLayoutAnchor",
+    "NSLayoutConstraint",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPopUpButton",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSStackView",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSTextField",
+    "NSTextFieldCell",
+    "NSUserInterfaceLayout",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSDistributedNotificationCenter",
+    # The one distributed post here passes a nil user-info dictionary, and the
+    # overload that takes it is gated on the type existing at all.
+    "NSDictionary",
+    # Geometry types, including the `NSEdgeInsets` the two stack views are padded
+    # with.
+    "objc2-core-foundation",
+    "NSGeometry",
+    "NSNotification",
+    "NSRunLoop",
+    "NSString",
+    "NSTimer",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # The settings dialog and the tray icon are plain Win32: no windowing crate, so

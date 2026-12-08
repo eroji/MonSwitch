@@ -173,11 +173,16 @@ impl App {
         SetDlgItemTextW(dialog, IDC_STATUS, shown.as_ptr());
     }
 
-    /// Drop the "reading" placeholder and nothing else: an error the user has not
-    /// read yet has to stay on screen.
-    fn clear_reading(&mut self) {
+    /// Drop the "reading" placeholder and nothing else. The stored line and the
+    /// control both have to go: the string is what the next `say` compares against,
+    /// the control is what the user is looking at, and clearing one without the
+    /// other leaves a dialog saying "reading the monitor's inputs" after the monitor
+    /// answered. Anything that is not this exact text is an error the user has not
+    /// read yet, so it stays.
+    unsafe fn clear_reading(&mut self, dialog: HWND) {
         if self.status == READING {
             self.status = String::new();
+            SetDlgItemTextW(dialog, IDC_STATUS, wide("").as_ptr());
         }
     }
 
@@ -784,7 +789,7 @@ unsafe fn job_done(dialog: HWND, app: &mut App) {
             }
             JobResult::Targets(Ok(targets)) => {
                 app.targets = targets;
-                app.clear_reading();
+                app.clear_reading(dialog);
                 app.fill_targets(dialog);
             }
             JobResult::Applied(Ok(())) => {
@@ -793,7 +798,7 @@ unsafe fn job_done(dialog: HWND, app: &mut App) {
                 log(&format!("switched to 0x{value:X}"));
             }
             JobResult::Targets(Err(e)) | JobResult::DisplayList(Err(e)) => {
-                app.clear_reading();
+                app.clear_reading(dialog);
                 app.say(dialog, e)
             }
             JobResult::Applied(Err(e)) => app.say(dialog, format!("switch failed: {e}")),

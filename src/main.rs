@@ -9,6 +9,11 @@
 
 mod ddc;
 mod hotkey;
+// Each platform's settings UI is its own windowing API: Win32 in `ui_win`,
+// AppKit in `ui_mac`. Both own the process for as long as they run, and neither
+// is built for the other's target.
+#[cfg(target_os = "macos")]
+mod ui_mac;
 #[cfg(windows)]
 mod ui_win;
 
@@ -16,10 +21,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use ddc_hi::{Ddc, Display};
 use monswitch::config::{self, Config};
 use std::{fs, io::Write};
-// Only the macOS run mode needs the event loop now: Windows has a native dialog
-// and its own message pump in `ui_win`.
-#[cfg(target_os = "macos")]
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
 
 fn log(msg: &str) {
     println!("{msg}");
@@ -100,38 +101,12 @@ fn cmd_list() -> Result<()> {
     Ok(())
 }
 
-/// The headless tao loop, macOS-only from here on: Windows runs the tray dialog
-/// in `ui_win`, which replaces this path entirely rather than sitting beside it.
-#[cfg(target_os = "macos")]
-fn cmd_run() -> Result<()> {
-    let cfg = load_config()?;
-
-    #[allow(unused_mut)]
-    let mut event_loop = EventLoopBuilder::new().build();
-    {
-        // Background app: no Dock icon, no menu bar.
-        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-        event_loop.set_activation_policy(ActivationPolicy::Accessory);
-    }
-
-    // Registered on the event loop's thread before the loop starts: both
-    // platforms deliver hotkey events to the thread that took the registration.
-    let mut hotkeys = hotkey::HotkeyController::new()?;
-    hotkeys.apply(&cfg.hotkey)?;
-
-    log(&format!("monswitch running; hotkey = {}", cfg.hotkey));
-    event_loop.run(move |_event, _, control_flow| {
-        let _keep_alive = &hotkeys;
-        *control_flow = ControlFlow::Wait;
-    })
-}
-
 fn usage() {
     println!(
         "monswitch — switch monitor input over DDC/CI with a global hotkey
 
 USAGE:
-  monswitch            run in the background and listen for the hotkey
+  monswitch            run the tray app and listen for the hotkey
   monswitch list       show monitors and their current input value
   monswitch set <n>    switch input now (decimal or 0x hex), e.g. monswitch set 0x0F
   monswitch switch     do what the hotkey does, once
@@ -154,15 +129,23 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         None | Some("run") => {
-            // Windows: the tray app with its settings dialog. The CLI
-            // subcommands below never start a UI.
+            // The tray app, which is a different toolkit on each platform: the
+            // Windows dialog in `ui_win`, the macOS window and menu bar item in
+            // `ui_mac`. The CLI subcommands below never start a UI.
             #[cfg(windows)]
             {
                 ui_win::run()
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             {
-                cmd_run()
+                ui_mac::run()
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                // No UI is built for a third platform, and `ddc-hi` has no
+                // backend here either, so this is a polite refusal rather than a
+                // compile error waiting to happen.
+                bail!("no background mode on this platform: use `monswitch set <n>`")
             }
         }
         Some("list") => cmd_list(),
