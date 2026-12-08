@@ -25,6 +25,7 @@
 #define IDC_SAVE       1007
 #define IDC_RESET      1008
 #define IDC_AUTOSTART  1011
+#define IDC_INSTALL    1012
 
 IDI_APP ICON "icon.ico"
 
@@ -82,8 +83,16 @@ BEGIN
     //
     // OS state, not config: what the box shows is what HKCU\...\Run holds, and
     // Save is what writes it (see `set_autostart` in src/ui_win.rs). It takes the
-    // class default styles, tab stop included, like the two buttons below it.
+    // class default styles, tab stop included, like the buttons below it.
     AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 7, 95, 120, 10
+
+    // The install action, on the left of the row because it is not a way of
+    // leaving the dialog the way the two on the right are. The text is a
+    // placeholder: `fill_install` in src/ui_win.rs sets the label the running exe
+    // deserves (`Install` or `Uninstall`, each with the ellipsis), and the width
+    // is what the longer of the two needs, which is why it still ends 51 units
+    // clear of Save and the dialog keeps the size it already had.
+    PUSHBUTTON      "Install", IDC_INSTALL, 7, 109, 62, 15
 
     // Save is the default button: Enter in any field except the capture, which
     // takes the key for itself, means save. Right-aligned to the same 7-unit
@@ -94,8 +103,8 @@ BEGIN
 END
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,3,3,0
- PRODUCTVERSION 0,3,3,0
+ FILEVERSION 0,4,0,0
+ PRODUCTVERSION 0,4,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -107,11 +116,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "MonSwitch"
-            VALUE "FileVersion", "0.3.3.0"
+            VALUE "FileVersion", "0.4.0.0"
             VALUE "InternalName", "monswitch.exe"
             VALUE "OriginalFilename", "monswitch.exe"
             VALUE "ProductName", "MonSwitch"
-            VALUE "ProductVersion", "0.3.3.0"
+            VALUE "ProductVersion", "0.4.0.0"
         END
     END
     BLOCK "VarFileInfo"

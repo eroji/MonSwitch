@@ -118,10 +118,25 @@ put a window in front of you; double-clicking the app still opens one.
 Both of those point at **where the executable is at the time you tick the box**, so keep it
 somewhere permanent first (`%LOCALAPPDATA%\Programs\monswitch\` on Windows,
 `/Applications/MonSwitch.app` on macOS). Move the file afterwards and the entry points at
-nothing; retick it from the new location.
+nothing; retick it from the new location. On Windows **Install…** does that move for you,
+from the same window (below).
 
 An entry written by an older build has no `--tray`, so the box reads unticked and the next
 Save replaces it with one that does.
+
+## Install it (Windows)
+
+A downloaded exe runs from wherever it happens to be. **Install…** copies it to
+`%LOCALAPPDATA%\Programs\MonSwitch\MonSwitch.exe`, points the login entry at the copy and
+adds a Start-menu entry. No elevation, no MSI, nothing machine-wide. It then asks whether to
+hand over to the installed copy — say yes, because until this one exits it owns the hotkey,
+and the two cannot both run.
+
+In the installed copy the same button reads **Uninstall…**: it removes the login entry and
+the Start-menu entry and schedules its own file for deletion at the next restart, since a
+process cannot delete the image it is running. The config in `%APPDATA%\monswitch` is kept
+either way. There is no such button on macOS — moving `MonSwitch.app` into
+`/Applications` is the whole install there.
 
 ## Manual checklist
 
@@ -151,6 +166,12 @@ Run this on each machine after installing a build; nothing in CI can click a con
    the old combo back. Pressing a plain letter says it needs a modifier.
 10. Tick the login box, Save, sign out and back in: nothing appears on screen, the item is
     in the tray / menu bar and the hotkey works.
+11. Windows only, from a copy outside `%LOCALAPPDATA%\Programs`: **Install…** names the folder
+    it will use, then that folder holds `MonSwitch.exe`, `HKCU\...\Run\monswitch` names it with
+    `--tray`, the Start-menu entry starts it, and the copy that installed it has exited.
+12. Windows only, from the installed copy: the button reads **Uninstall…**, the login entry and
+    the Start-menu entry are gone as soon as it is confirmed, the file is gone after a restart,
+    and the config is where it always was.
 
 ## Platform behaviour you should know
 
@@ -164,4 +185,5 @@ Run this on each machine after installing a build; nothing in CI can click a con
   is ever re-read on the main thread, so a sleeping monitor cannot freeze the window; the
   control just keeps saying `reading…` until the panel answers or the job comes back empty.
 - The autostart entry on both platforms runs the same binary you are using, with `--tray`.
-  Move or rename the binary and retick the box; there is no installer to fix it for you.
+  Move or rename the binary and retick the box; on Windows **Install…** is what puts the
+  binary somewhere it will not be moved, on macOS there is no installer to do it for you.

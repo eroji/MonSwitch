@@ -1,6 +1,6 @@
 [package]
 name = "monswitch"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 description = "Global hotkey that switches a monitor's input over DDC/CI (Windows + macOS)"
 
@@ -99,6 +99,12 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    # The uninstall schedules the running image for deletion at the next restart;
+    # a process cannot delete the file it is executing.
+    "Win32_Storage_FileSystem",
+    # The Start-menu shortcut is a shell COM object, and `CoCreateInstance` needs
+    # the apartment `run()` puts the UI thread in.
+    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     # The "start with Windows" checkbox writes HKCU\...\Run.

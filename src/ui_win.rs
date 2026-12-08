@@ -13,6 +13,13 @@
 //! `WM_CLOSE` (the caption's X) asks and then quits; Esc and minimise only hide,
 //! which is what keeps the hotkey and the tray item alive.
 //!
+//! One button is about where the exe lives rather than what it is configured to do.
+//! Run from `%LOCALAPPDATA%\Programs\MonSwitch` and it offers to take that install
+//! apart; run it from anywhere else - a downloaded file in Downloads, say - and it
+//! offers to copy itself there, point the login entry at the copy and put a
+//! Start-menu entry beside it. Per-user only: no elevation, no MSI, nothing
+//! machine-wide.
+//!
 //! DDC/CI is why there are job threads: a capability-string read costs hundreds
 //! of milliseconds per monitor and a VCP write can block for a second on a panel
 //! that has stopped answering, so no `ddc::` call ever runs on the UI thread. A
@@ -33,14 +40,22 @@ use monswitch::config::{self, Config, LoadStatus};
 use monswitch::keycombo::KeyCombo;
 use monswitch::vesa;
 use std::ffi::c_void;
+use std::fs;
 use std::mem;
 use std::os::raw::c_int;
+use std::path::Path;
+use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
-    ERROR_SUCCESS, FALSE, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
-    WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
+    ERROR_SUCCESS, FALSE, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WIN32_ERROR, WPARAM,
+};
+use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+use windows_sys::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::System::Registry::{
@@ -70,16 +85,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CB_SETCURSEL, CBN_SELCHANGE, CreateDialogParamW, CreatePopupMenu, DLGC_WANTALLKEYS,
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetDlgItem,
     GetDlgItemTextW, GetMessageW, GetParent, GetWindowLongPtrW, HMENU, IDCANCEL, IDYES,
-    IsDialogMessageW, IsIconic, LoadIconW, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO,
-    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, SC_MINIMIZE, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW,
-    SetDlgItemTextW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, TranslateMessage,
-    WINDOW_LONG_PTR_INDEX, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
-    WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_NCDESTROY,
-    WM_NEXTDLGCTL, WM_NULL, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    IsDialogMessageW, IsIconic, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
+    MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, SC_MINIMIZE, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendDlgItemMessageW, SendMessageW, SetDlgItemTextW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS,
+    TrackPopupMenu, TranslateMessage, WINDOW_LONG_PTR_INDEX, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NEXTDLGCTL, WM_NULL, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SYSCOMMAND, WM_SYSKEYDOWN,
 };
-use windows_sys::core::{PCWSTR, PWSTR};
+use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 
 /// The ids below are the ones in `windows/monswitch.rc`. The template numbers its
 /// controls and Rust asks for them by the same number at runtime, so a mismatch
@@ -94,6 +110,7 @@ const IDC_HOTKEY: c_int = 1004;
 const IDC_SAVE: c_int = 1007;
 const IDC_RESET: c_int = 1008;
 const IDC_AUTOSTART: c_int = 1011;
+const IDC_INSTALL: c_int = 1012;
 
 /// The login-time autostart location: the key the Run dialog, Task Manager's
 /// Startup tab and every other launcher write, under `HKCU` so no elevation is
@@ -110,6 +127,33 @@ const RUN_VALUE: &str = "monswitch";
 /// which all read the 64-bit one; on 32-bit Windows, where there is only one view,
 /// the flag is ignored. It is what every other writer of that key passes.
 const RUN_ACCESS: u32 = KEY_SET_VALUE | KEY_WOW64_64KEY;
+
+/// Where a per-user install puts the binary: `%LOCALAPPDATA%\Programs\MonSwitch`.
+/// `Programs` under `LocalAppData` is where every other per-user app goes, it needs
+/// no elevation, and it is the folder the README has always told people to move the
+/// exe to by hand - which is also what decides the button's label, so the two can
+/// never disagree about what "installed" means.
+const INSTALL_FOLDER: &str = r"Programs\MonSwitch";
+/// The installed binary's name, whatever the downloaded file was called: the name
+/// the app ships under, the one the Start-menu entry points at, and the one the
+/// uninstall finds its own file by.
+const INSTALL_EXE: &str = "MonSwitch.exe";
+/// The per-user Start menu, `%APPDATA%\Microsoft\Windows\Start Menu\Programs`,
+/// relative to the roaming app-data folder. Not the all-users one: that needs
+/// elevation, and this install deliberately does not.
+const START_MENU: &str = r"Microsoft\Windows\Start Menu\Programs";
+/// What the one button says, two ways. Both carry the ellipsis because neither
+/// action is finished by the click: each one asks first, and the dialog that asks
+/// is the point of the button.
+const INSTALL_LABEL: &str = "Install\u{2026}";
+const UNINSTALL_LABEL: &str = "Uninstall\u{2026}";
+/// `CLSID_ShellLink`, `IID_IShellLinkW` and `IID_IPersistFile`. windows-sys 0.61
+/// exports the shell's class ids and none of its interfaces, so the three the
+/// Start-menu entry needs are spelled out here from the SDK headers, and used with
+/// the two vtables declared beside them below.
+const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+const IID_ISHELL_LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+const IID_IPERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
 
 /// The tray icon's callback; its `lParam` carries the mouse message.
 const WM_TRAY: u32 = WM_APP + 1;
@@ -166,6 +210,11 @@ const APP_TITLE: &str = "MonSwitch";
 /// Single-instance lock name. `Local\` is per-session on purpose: two users on
 /// one machine each own a keyboard, so each gets to own a monswitch.
 const INSTANCE_MUTEX: &str = "Local\\monswitch";
+
+/// The same lock's handle, kept so an install can hand it to the copy it starts
+/// (see [`release_single_instance`]). Otherwise held until exit on purpose, because
+/// letting go of it mid-run would allow a third copy beside this one.
+static SINGLE_INSTANCE: AtomicIsize = AtomicIsize::new(0);
 
 /// What a finished job brought back. The `String` errors are formatted with
 /// `{:#}` by the worker, because the UI thread must be able to show a DDC failure
@@ -238,6 +287,8 @@ impl App {
         // What the OS says, not what the config says: the box reflects
         // `HKCU\...\Run`, and Save is what changes it.
         fill_autostart(dialog);
+        // Likewise the one button whose meaning is where this exe is running from.
+        fill_install(dialog);
         // Nothing is shown for the target yet: with no read in hand there is no list
         // to fill and no number this app can claim about the panel, so the field is
         // empty and carries its hint, and the current input says unknown. A monitor
@@ -412,6 +463,25 @@ pub fn run(start_hidden: bool) -> Result<()> {
             return startup_error("could not initialise the common controls (comctl32)");
         }
 
+        // The Start-menu shortcut an install creates is a COM object, and COM is
+        // initialised per thread, so this is the one call, on the one thread that
+        // will ever make a shortcut. `S_OK` (apartment now up) and `S_FALSE` (this
+        // thread already had one) are both success, and so is `RPC_E_CHANGED_MODE`:
+        // something already in this process chose a different model, and the link
+        // object works in the apartment that won. Anything else is logged rather
+        // than fatal - an app that cannot add a Start-menu entry is a worse
+        // outcome than a Start menu with one entry missing, and the install reports
+        // that step by itself when the object cannot be created. There is no
+        // `CoUninitialize`: the thread this belongs to lives as long as the process
+        // does, and exit releases the apartment.
+        let apartment = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        if apartment != S_OK && apartment != S_FALSE && apartment != RPC_E_CHANGED_MODE {
+            log(&format!(
+                "no COM apartment on the UI thread: {}",
+                hresult(apartment)
+            ));
+        }
+
         // No manager means no hotkey ever, which is no app at all: this is the
         // one startup failure that cannot be reported in the window, because
         // there would be nothing left to show it in.
@@ -512,9 +582,10 @@ pub fn run(start_hidden: bool) -> Result<()> {
 }
 
 /// True when another monswitch already holds [`INSTANCE_MUTEX`], after asking it
-/// to show its window. The handle is deliberately never closed: letting go of it
-/// while this process runs would allow a third copy beside it, and process exit
-/// closes it for us.
+/// to show its window. The handle is deliberately never closed on the way out:
+/// letting go of it while this process runs would allow a third copy beside it,
+/// and process exit closes it for us. The install is the one moment giving it up
+/// early is right, and [`release_single_instance`] is where that happens.
 unsafe fn second_instance() -> bool {
     let name = wide(INSTANCE_MUTEX);
     let mutex = CreateMutexW(ptr::null(), TRUE, name.as_ptr());
@@ -522,6 +593,9 @@ unsafe fn second_instance() -> bool {
     // starting anyway beats refusing to run over a lock we could not read. The
     // value of `GetLastError` is only meaningful here, immediately after the call.
     if mutex.is_null() || GetLastError() != ERROR_ALREADY_EXISTS {
+        // This copy is the running one, so its handle goes where the install can
+        // reach it. A null one stores as 0, which is what "no lock" already means.
+        SINGLE_INSTANCE.store(mutex as isize, Ordering::Relaxed);
         return false;
     }
     // The dialog exists under this caption even while hidden, so the running
@@ -537,6 +611,18 @@ unsafe fn second_instance() -> bool {
         PostMessageW(other, WM_SHOW_SETTINGS, 0, 0);
     }
     true
+}
+
+/// Let go of the single-instance lock before starting the installed copy. Without
+/// this the new process finds the lock held by this one, asks this window to show
+/// itself and quits without becoming anything, so an install that worked would look
+/// exactly like one that did nothing. Only the hand-over path calls it, and only
+/// once: after this the process is on its way out either way.
+fn release_single_instance() {
+    let handle = SINGLE_INSTANCE.swap(0, Ordering::Relaxed);
+    if handle != 0 {
+        unsafe { CloseHandle(handle as HANDLE) };
+    }
 }
 
 /// `GetMessage`/`DispatchMessage`, with `IsDialogMessageW` first: a modeless
@@ -731,6 +817,16 @@ unsafe fn command(dialog: HWND, wparam: WPARAM) -> LRESULT {
         // hands back are shown after it, by the caller.
         match (id, code) {
             (IDC_SAVE, _) => app_mut(dialog).and_then(|app| save(app, dialog)),
+            // Install and Uninstall: one button, a conversation of its own. It asks,
+            // works, and says what happened, and its prompts pump messages at
+            // moments where a borrowed `App` would be a hazard - a Quit answered
+            // inside one of them frees the state under the flow. So nothing here
+            // borrows it, and no field of the dialog matters: what the button does
+            // is decided by where the exe is running from, not by what is typed in.
+            (IDC_INSTALL, _) => {
+                install_button(dialog);
+                None
+            }
             // Esc puts the window away. The X is `WM_CLOSE` and quits; a key that
             // ended the process from inside a text field would be a trap.
             (IDCANCEL, _) => app_mut(dialog).and_then(|app| hide(app, dialog, false)),
@@ -933,56 +1029,74 @@ fn autostart_enabled() -> bool {
 /// Add or remove monswitch's entry in [`RUN_KEY`], in whichever direction the box
 /// says. Only Save calls it: everything else in this window writes on Save, so a
 /// tick the user takes back before pressing the button never reaches the registry.
+/// Install and uninstall write the same slot through the same two helpers, with a
+/// path of their own choosing.
 fn set_autostart(enable: bool) -> Result<()> {
+    if enable {
+        let path = exe_path()?;
+        write_run_value(&run_command_for(&path))
+    } else {
+        remove_run_value()
+    }
+}
+
+/// Write monswitch's [`RUN_KEY`] entry, with `command` as its value. Taking the
+/// whole command line is what lets the login entry name a binary that is not this
+/// one: Save passes the running exe, an install passes the copy it just made.
+fn write_run_value(command: &str) -> Result<()> {
+    let sub_key = wide(RUN_KEY);
+    let value_name = wide(RUN_VALUE);
+    let command = wide(command);
+
+    // `RegCreateKeyExW` rather than an open: a profile that has never run a
+    // launcher has no `Run` key at all, and this is the moment it needs one.
+    let mut key: HKEY = ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            0,
+            ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            RUN_ACCESS,
+            ptr::null(),
+            &mut key,
+            ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(anyhow!("could not open HKCU\\{RUN_KEY}: {}", win32(status)));
+    }
+    // `REG_SZ`, in UTF-16 including the terminator, because that is what
+    // userinit runs at login: an `EXPAND_SZ` would be identical here (no `%`
+    // in a path we did not write) and would not be offered by `RRF_RT_REG_SZ`.
+    let status = unsafe {
+        RegSetValueExW(
+            key,
+            value_name.as_ptr(),
+            0,
+            REG_SZ,
+            command.as_ptr() as *const u8,
+            (command.len() * mem::size_of::<u16>()) as u32,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS {
+        return Err(anyhow!(
+            "could not write HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
+            win32(status)
+        ));
+    }
+    Ok(())
+}
+
+/// Remove monswitch's entry from [`RUN_KEY`]. Unchecking the box calls it, and so
+/// does the uninstall.
+fn remove_run_value() -> Result<()> {
     let sub_key = wide(RUN_KEY);
     let value_name = wide(RUN_VALUE);
 
-    if enable {
-        let path = exe_path()?;
-        let command = wide(&run_command_for(&path));
-        // `RegCreateKeyExW` rather than an open: a profile that has never run a
-        // launcher has no `Run` key at all, and this is the moment it needs one.
-        let mut key: HKEY = ptr::null_mut();
-        let status = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                sub_key.as_ptr(),
-                0,
-                ptr::null(),
-                REG_OPTION_NON_VOLATILE,
-                RUN_ACCESS,
-                ptr::null(),
-                &mut key,
-                ptr::null_mut(),
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(anyhow!("could not open HKCU\\{RUN_KEY}: {}", win32(status)));
-        }
-        // `REG_SZ`, in UTF-16 including the terminator, because that is what
-        // userinit runs at login: an `EXPAND_SZ` would be identical here (no `%`
-        // in a path we did not write) and would not be offered by `RRF_RT_REG_SZ`.
-        let status = unsafe {
-            RegSetValueExW(
-                key,
-                value_name.as_ptr(),
-                0,
-                REG_SZ,
-                command.as_ptr() as *const u8,
-                (command.len() * mem::size_of::<u16>()) as u32,
-            )
-        };
-        unsafe { RegCloseKey(key) };
-        if status != ERROR_SUCCESS {
-            return Err(anyhow!(
-                "could not write HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
-                win32(status)
-            ));
-        }
-        return Ok(());
-    }
-
-    // Unchecking opens rather than creates: removing an entry that was never
+    // Removing opens rather than creates: removing an entry that was never
     // written must not leave an empty `Run` key behind as proof somebody clicked.
     let mut key: HKEY = ptr::null_mut();
     let status =
@@ -1017,9 +1131,11 @@ fn run_command_for(path: &str) -> String {
     format!("\"{path}\" --tray")
 }
 
-/// This executable's own path, which is what the Run entry has to point at: no
-/// installer and no copy step, the entry names the binary that is running, so
-/// moving the file means ticking the box once more after the move.
+/// This executable's own path: what the login entry points at when the checkbox
+/// saves it, what an install copies, and what an uninstall schedules for deletion.
+/// The checkbox names the binary that is running, so moving the file means ticking
+/// the box once more from the new place - or installing, which puts a copy where it
+/// will not be moved from.
 ///
 /// `GetModuleFileNameW` reports a full buffer by returning its size, and on recent
 /// Windows may return a length larger than the buffer it was given, so the length
@@ -1103,6 +1219,446 @@ fn run_command() -> Result<Option<String>> {
 /// line it would bring with it.
 fn win32(status: WIN32_ERROR) -> String {
     format!("Windows error {status}")
+}
+
+// ---- install / uninstall --------------------------------------------------
+
+/// The folder a per-user install owns, or `None` when Windows has no
+/// `%LOCALAPPDATA%` for this process (a service session, a stripped environment).
+/// Every install path in this file goes through here so they cannot drift apart.
+fn install_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|local| local.join(INSTALL_FOLDER))
+}
+
+/// The binary an install creates: `<install dir>\MonSwitch.exe`.
+fn installed_exe() -> Option<PathBuf> {
+    install_dir().map(|dir| dir.join(INSTALL_EXE))
+}
+
+/// The Start-menu entry, `%APPDATA%\Microsoft\Windows\Start Menu\Programs\MonSwitch.lnk`,
+/// named after what the user reads in the menu rather than after the file on disk.
+fn start_menu_link() -> Option<PathBuf> {
+    dirs::data_dir().map(|appdata| appdata.join(START_MENU).join(format!("{APP_TITLE}.lnk")))
+}
+
+/// Is the running binary the installed one? That single question is what the
+/// button's label and its action both answer, so the comparison is the one Windows
+/// makes: paths differing only in case are the same path. The folder's case is not
+/// academic either - the README has always spelled it `monswitch` and the install
+/// writes `MonSwitch`.
+fn running_installed() -> bool {
+    let (Some(installed), Ok(running)) = (installed_exe(), exe_path()) else {
+        return false;
+    };
+    running.eq_ignore_ascii_case(&installed.display().to_string())
+}
+
+/// `WM_INITDIALOG`: the label of the one control that changes with where the exe
+/// sits. The sibling of [`fill_autostart`]: it reports the machine's state, not the
+/// config's, and the click is what changes the machine.
+unsafe fn fill_install(dialog: HWND) {
+    let label = wide(if running_installed() {
+        UNINSTALL_LABEL
+    } else {
+        INSTALL_LABEL
+    });
+    SetDlgItemTextW(dialog, IDC_INSTALL, label.as_ptr());
+}
+
+/// `IShellLinkW`'s vtable. windows-sys 0.61 exports the shell's class ids and none
+/// of its interfaces, so the layout is declared here, in the order `shobjidl_core.h`
+/// declares the methods. Only the slots this file calls are typed as functions; the
+/// rest are pointer-sized holes - never read, present so the offsets of the calls
+/// below are the ones the header gives them, exactly as the bindings crate itself
+/// spells the methods it does not bind.
+#[repr(C)]
+#[allow(dead_code)]
+struct ShellLinkVtbl {
+    query_interface: unsafe extern "system" fn(
+        this: *mut c_void,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    get_path: usize,
+    get_idlist: usize,
+    set_idlist: usize,
+    get_description: usize,
+    set_description: unsafe extern "system" fn(this: *mut c_void, text: PCWSTR) -> HRESULT,
+    get_working_directory: usize,
+    set_working_directory: unsafe extern "system" fn(this: *mut c_void, dir: PCWSTR) -> HRESULT,
+    get_arguments: usize,
+    set_arguments: unsafe extern "system" fn(this: *mut c_void, args: PCWSTR) -> HRESULT,
+    get_hotkey: usize,
+    set_hotkey: usize,
+    get_show_cmd: usize,
+    set_show_cmd: usize,
+    get_icon_location: usize,
+    set_icon_location: usize,
+    set_relative_path: usize,
+    resolve: usize,
+    set_path: unsafe extern "system" fn(this: *mut c_void, path: PCWSTR) -> HRESULT,
+}
+
+/// `IPersistFile`'s vtable: `IUnknown`, then the one method of `IPersist`, then its
+/// own five in declaration order (`IsDirty`, `Load`, `Save`, `SaveCompleted`,
+/// `GetCurFile`).
+#[repr(C)]
+#[allow(dead_code)]
+struct PersistFileVtbl {
+    query_interface: unsafe extern "system" fn(
+        this: *mut c_void,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    get_class_id: usize,
+    is_dirty: usize,
+    load: usize,
+    save: unsafe extern "system" fn(this: *mut c_void, file: PCWSTR, remember: BOOL) -> HRESULT,
+    save_completed: usize,
+    get_cur_file: usize,
+}
+
+/// Put a Start-menu entry for `target` at `link`, the way Explorer makes one: the
+/// shell's own link object, its fields filled, the file written through
+/// `IPersistFile`. Doing it by hand instead (the `.lnk` format is a shell item list)
+/// is how a shortcut ends up pointing at nothing after a Windows update.
+///
+/// `unsafe` because it talks to COM, which needs the apartment `run()` asked for on
+/// this thread. The object is created, used and released here and never escapes.
+unsafe fn create_shortcut(link: &Path, target: &Path, working_dir: &Path) -> Result<()> {
+    let mut object: *mut c_void = ptr::null_mut();
+    let status = CoCreateInstance(
+        &CLSID_SHELL_LINK,
+        ptr::null_mut(),
+        CLSCTX_INPROC_SERVER,
+        &IID_ISHELL_LINK,
+        &mut object,
+    );
+    if status != S_OK || object.is_null() {
+        return Err(anyhow!(
+            "could not create a shell link: {}",
+            hresult(status)
+        ));
+    }
+    // Its own function so an early return inside it cannot skip the `release` in the
+    // caller: this process runs for weeks, and a leaked link object per click of a
+    // button is a leak someone would have to explain.
+    let written = fill_shortcut(object, link, target, working_dir);
+    // A COM object is a pointer to its vtable pointer: two derefs to reach a slot,
+    // here and in `fill_shortcut`.
+    let vtbl = &**(object as *mut *const ShellLinkVtbl);
+    (vtbl.release)(object);
+    written
+}
+
+/// The four fields the entry needs, then the file. Every failure names the method
+/// that gave it back, because "the shortcut failed" is not a thing to act on.
+unsafe fn fill_shortcut(
+    object: *mut c_void,
+    link: &Path,
+    target: &Path,
+    working_dir: &Path,
+) -> Result<()> {
+    let link_vtbl = &**(object as *mut *const ShellLinkVtbl);
+    let target_w = wide(&target.display().to_string());
+    // The install folder as the working directory, so a copy started from the menu
+    // is no different from one started by double-clicking it in Explorer.
+    let dir_w = wide(&working_dir.display().to_string());
+    let title_w = wide(APP_TITLE);
+    // Set to nothing explicitly: no argument is the double-click case, which is
+    // what a Start-menu entry is, and saying so here is cheaper than a reader
+    // wondering whether the link inherits something from the shell.
+    let no_arguments = wide("");
+    checked(
+        (link_vtbl.set_path)(object, target_w.as_ptr()),
+        "IShellLinkW::SetPath",
+    )?;
+    checked(
+        (link_vtbl.set_working_directory)(object, dir_w.as_ptr()),
+        "IShellLinkW::SetWorkingDirectory",
+    )?;
+    checked(
+        (link_vtbl.set_description)(object, title_w.as_ptr()),
+        "IShellLinkW::SetDescription",
+    )?;
+    checked(
+        (link_vtbl.set_arguments)(object, no_arguments.as_ptr()),
+        "IShellLinkW::SetArguments",
+    )?;
+
+    // The Programs folder exists in any profile that has ever had a Start menu, and
+    // `IPersistFile::Save` makes no directories of its own, so the rare one without
+    // it is made first rather than written into an error. Before the interface is
+    // asked for, so a failure here cannot leave that one unreleased.
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| anyhow!("could not create {}: {e}", parent.display()))?;
+    }
+    let mut file: *mut c_void = ptr::null_mut();
+    let status = (link_vtbl.query_interface)(object, &IID_IPERSIST_FILE, &mut file);
+    if status != S_OK || file.is_null() {
+        return Err(anyhow!(
+            "the shell link has no IPersistFile: {}",
+            hresult(status)
+        ));
+    }
+    let link_w = wide(&link.display().to_string());
+    let file_vtbl = &**(file as *mut *const PersistFileVtbl);
+    // `TRUE` asks the object to remember the file name, which is what a caller that
+    // meant to save twice needs; here it is only the documented shape of the call.
+    let status = (file_vtbl.save)(file, link_w.as_ptr(), TRUE);
+    (file_vtbl.release)(file);
+    if status != S_OK {
+        return Err(anyhow!(
+            "could not write {}: {}",
+            link.display(),
+            hresult(status)
+        ));
+    }
+    Ok(())
+}
+
+/// Turn a failing `HRESULT` into the sentence the user needs: which call, which
+/// number. See [`win32`] for why the number is printed and not translated.
+fn checked(status: HRESULT, what: &str) -> Result<()> {
+    if status == S_OK {
+        return Ok(());
+    }
+    Err(anyhow!("{what} failed: {}", hresult(status)))
+}
+
+/// An `HRESULT` in the form a support question quotes. Negative decimal is the
+/// useless version of this, so the number is shown as the facility/code it is.
+fn hresult(status: HRESULT) -> String {
+    format!("Windows error 0x{:08X}", status as u32)
+}
+
+/// The button's two directions, chosen by where this exe is running from: a copy
+/// in its install folder offers to take itself away, anything else offers to put
+/// itself somewhere permanent.
+unsafe fn install_button(dialog: HWND) {
+    if running_installed() {
+        uninstall(dialog);
+    } else {
+        install(dialog);
+    }
+}
+
+/// Copy the running exe into [`INSTALL_FOLDER`], point the login entry and the
+/// Start menu at the copy, and offer to hand the session over to it. Nothing here
+/// asks for elevation: the folder, the `HKCU` value and the per-user Start menu are
+/// all this user's own, which is the whole point of a per-user install.
+///
+/// The order is the one with the least to explain. No folder or no copy stops
+/// everything, because nothing is installed yet; the registry and the shortcut are
+/// reported and then worked around, because a half install the user has been told
+/// about is worth more than a silent rollback of a file they did not know had been
+/// copied.
+unsafe fn install(dialog: HWND) {
+    let (Some(dir), Some(installed), Ok(source)) = (install_dir(), installed_exe(), exe_path())
+    else {
+        error_dialog(
+            dialog,
+            "Windows did not give this process a folder to install into",
+        );
+        return;
+    };
+    // The resolved folder, not `%LOCALAPPDATA%`: the user is agreeing to a place they
+    // can open in Explorer afterwards, and an environment variable is not one.
+    let question = format!(
+        "Install {APP_TITLE} to {} and start it with Windows?",
+        dir.display()
+    );
+    if ask(dialog, &question) != IDYES || !alive(dialog) {
+        return;
+    }
+
+    // The folder and the binary, the only two steps that stop everything: with no
+    // copy there is nothing installed to report on. The running image is copied,
+    // never moved or deleted - this process is executing it, Windows lets the file be
+    // read while it runs, and the file the user downloaded stays where they put it.
+    if let Err(e) = fs::create_dir_all(&dir) {
+        error_dialog(
+            dialog,
+            &format!("install failed: could not create {}: {e}", dir.display()),
+        );
+        return;
+    }
+    if let Err(e) = fs::copy(&source, &installed) {
+        error_dialog(
+            dialog,
+            &format!(
+                "install failed: could not copy {source} to {}: {e}",
+                installed.display()
+            ),
+        );
+        return;
+    }
+    log(&format!("installed {source} as {}", installed.display()));
+
+    // What went wrong after the copy. Kept to be said once, before the next
+    // question, so a failure cannot be mistaken for part of it.
+    let mut problems: Vec<String> = Vec::new();
+    // The login entry, now naming the *installed* copy rather than this one, and
+    // through the same writer Save uses: one slot, one shape of value, whatever
+    // route the user took to fill it.
+    if let Err(e) = write_run_value(&run_command_for(&installed.display().to_string())) {
+        problems.push(format!("the login entry was not written: {e:#}"));
+    }
+    match start_menu_link() {
+        Some(link) => {
+            if let Err(e) = create_shortcut(&link, &installed, &dir) {
+                problems.push(format!("the Start menu entry was not created: {e:#}"));
+            } else {
+                log(&format!("added the Start menu entry at {}", link.display()));
+            }
+        }
+        None => problems.push("Windows did not give a Start menu to put an entry in".to_string()),
+    }
+    if !problems.is_empty() {
+        error_dialog(dialog, &problems.join("\n"));
+        if !alive(dialog) {
+            return;
+        }
+    }
+    // The box reports what `HKCU\..\Run` holds, and that changed underneath it: a
+    // tick that still says "this exe" would be a lie with a Save behind it.
+    fill_autostart(dialog);
+
+    if ask(dialog, "Start the installed copy now?") != IDYES {
+        if !alive(dialog) {
+            return;
+        }
+        note_dialog(
+            dialog,
+            &format!(
+                "{APP_TITLE} is installed. This copy keeps running; the next launch should come \
+                 from the Start menu, or from Windows at the next login."
+            ),
+        );
+        return;
+    }
+    if !alive(dialog) {
+        return;
+    }
+    // The lock goes before the spawn, not at exit: the new copy would find it held,
+    // ask this window to show itself and quit, and an install that worked would look
+    // like one that did nothing.
+    release_single_instance();
+    // No arguments at all: that is the double-click case, so the copy the user has
+    // just installed opens its window and the hand-over is visible.
+    match std::process::Command::new(&installed)
+        .current_dir(&dir)
+        .spawn()
+    {
+        Err(e) => {
+            error_dialog(
+                dialog,
+                &format!("installed, but the installed copy did not start: {e}"),
+            );
+            // Honest, and only true on this path: this copy keeps running and owns
+            // the hotkey, but it no longer owns the lock, so a second copy could now
+            // start beside it until this one exits.
+            log("install: started without its single-instance lock after a failed spawn");
+        }
+        Ok(_) => {
+            // Out through the tray menu's door: the icon goes, the state goes, the
+            // pump ends, and the hotkey registration goes with the process. Staying
+            // alive would mean two copies owning the same keys in turn.
+            log("install: handing over to the installed copy");
+            DestroyWindow(dialog);
+        }
+    }
+}
+
+/// Take the install back: the login entry and the Start-menu entry go now, the file
+/// itself at the next restart because this very process is executing it. The config
+/// is left alone - it lives in the roaming app-data folder, and somebody removing a
+/// program is not somebody who has asked for their settings to be erased with it.
+unsafe fn uninstall(dialog: HWND) {
+    let question = format!(
+        "Remove {APP_TITLE} from this PC? Your settings in {} are kept.\n\nThis copy is running, \
+         so its file is deleted the next time Windows restarts.",
+        config::config_dir().display()
+    );
+    if ask(dialog, &question) != IDYES || !alive(dialog) {
+        return;
+    }
+
+    let mut problems: Vec<String> = Vec::new();
+    // The login entry first: the one outcome worse than no entry is an entry that
+    // tries to start a file the session manager is about to delete.
+    if let Err(e) = remove_run_value() {
+        problems.push(format!("the login entry was not removed: {e:#}"));
+    }
+    // The menu entry goes now rather than on the restart, because the Start menu is
+    // where a dead entry gets clicked by accident. No entry is the state that was
+    // asked for, whatever reason there was not one already.
+    if let Some(link) = start_menu_link()
+        && let Err(e) = fs::remove_file(&link)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        problems.push(format!("could not remove {}: {e}", link.display()));
+    }
+    // The running image: `MoveFileExW` with no destination is the documented ask for
+    // "delete this at the next restart", and it works without elevation because the
+    // pending-operations list is read from `HKCU` as well as the machine's. Asking
+    // for a reboot is the honest trade - nothing else in Windows takes a file away
+    // from the process that is running it.
+    match exe_path() {
+        Ok(path) => {
+            let path_w = wide(&path);
+            if MoveFileExW(path_w.as_ptr(), ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) == FALSE {
+                problems.push(format!(
+                    "could not schedule {path} for deletion at the next restart: {}",
+                    win32(GetLastError())
+                ));
+            } else {
+                log(&format!(
+                    "scheduled {path} for deletion at the next restart"
+                ));
+            }
+        }
+        Err(e) => problems.push(format!(
+            "could not find this executable to delete it: {e:#}"
+        )),
+    }
+    // Said while there is still a window to own the box and a pump to run it.
+    if !problems.is_empty() {
+        error_dialog(dialog, &problems.join("\n"));
+    }
+    // The icon leaves with the window (`WM_DESTROY`), which is the point: a program
+    // that has been uninstalled must not leave a tray icon that still answers. The
+    // empty install folder is left behind on purpose - `MoveFileEx` has no flag for
+    // "and this directory too", and an empty folder off the Start menu's list is not
+    // worth a second scheduled operation the user cannot see.
+    log("uninstall: quitting; the file goes at the next restart");
+    DestroyWindow(dialog);
+}
+
+/// A yes/no question in the app's own title bar, which is where every dialog this
+/// file puts up lives.
+unsafe fn ask(dialog: HWND, text: &str) -> MESSAGEBOX_RESULT {
+    let text = wide(text);
+    let title = wide(APP_TITLE);
+    MessageBoxW(
+        dialog,
+        text.as_ptr(),
+        title.as_ptr(),
+        MB_YESNO | MB_ICONQUESTION,
+    )
+}
+
+/// Is the dialog still there? Every prompt in the two flows above runs its own
+/// message loop, and a Quit answered from the tray inside one of them has already
+/// freed the state and ended the pump; the controls left to drive belong to a
+/// window that no longer exists.
+fn alive(dialog: HWND) -> bool {
+    unsafe { !app_of(dialog).is_null() }
 }
 
 /// Take everything the workers left behind and push it into the controls. The
@@ -1697,6 +2253,24 @@ fn error_dialog(dialog: HWND, text: &str) {
             message.as_ptr(),
             title.as_ptr(),
             MB_ICONERROR | MB_OK,
+        );
+    }
+}
+
+/// The non-error sibling of [`error_dialog`]: news the user has to read that is not
+/// a complaint - an install that finished while this copy kept running, and when the
+/// installed one takes over. Logged by the same rule, because the box goes away and
+/// the file does not.
+fn note_dialog(dialog: HWND, text: &str) {
+    log(text);
+    let message = wide(text);
+    let title = wide(APP_TITLE);
+    unsafe {
+        MessageBoxW(
+            dialog,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
         );
     }
 }
