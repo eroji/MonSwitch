@@ -7,22 +7,14 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ddc;
+mod hotkey;
+
 use anyhow::{Context, Result, anyhow, bail};
 use ddc_hi::{Ddc, Display};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use monswitch::config::{self, Config};
-use std::{
-    fs,
-    io::Write,
-    str::FromStr,
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::Duration,
-};
+use std::{fs, io::Write};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-
-/// MCCS VCP code for "Input Select".
-const INPUT_SELECT: u8 = 0x60;
 
 fn log(msg: &str) {
     println!("{msg}");
@@ -73,59 +65,6 @@ fn load_config() -> Result<Config> {
     }
 }
 
-fn describe(d: &Display) -> String {
-    let i = &d.info;
-    format!(
-        "{} | id: {} | mfr: {} | model: {}",
-        i.backend,
-        i.id,
-        i.manufacturer_id.as_deref().unwrap_or("?"),
-        i.model_name.as_deref().unwrap_or("?"),
-    )
-}
-
-/// Pick the monitor to talk to: substring match first, else the only one present.
-fn find_monitor(pattern: Option<&str>) -> Result<Display> {
-    let mut displays = Display::enumerate();
-    if displays.is_empty() {
-        bail!("no DDC/CI-capable monitors found (is DDC/CI enabled in the monitor's OSD?)");
-    }
-    if let Some(p) = pattern.map(str::to_lowercase) {
-        if let Some(idx) = displays.iter().position(|d| {
-            let i = &d.info;
-            [Some(&i.id), i.model_name.as_ref(), i.manufacturer_id.as_ref()]
-                .into_iter()
-                .flatten()
-                .any(|s| s.to_lowercase().contains(&p))
-        }) {
-            return Ok(displays.swap_remove(idx));
-        }
-    }
-    if displays.len() == 1 {
-        return Ok(displays.remove(0));
-    }
-    let list: Vec<String> = displays.iter().map(describe).collect();
-    Err(anyhow!(
-        "several monitors found and none matched {:?}:\n  {}",
-        pattern,
-        list.join("\n  ")
-    ))
-}
-
-fn switch(cfg: &Config) -> Result<()> {
-    let mut mon = find_monitor(cfg.monitor.as_deref())?;
-    for w in &cfg.pre_writes {
-        mon.handle
-            .set_vcp_feature(w.code, w.value)
-            .with_context(|| format!("writing VCP 0x{:02X} = 0x{:X}", w.code, w.value))?;
-        thread::sleep(Duration::from_millis(50));
-    }
-    mon.handle
-        .set_vcp_feature(INPUT_SELECT, cfg.target_input)
-        .with_context(|| format!("setting input to 0x{:X}", cfg.target_input))?;
-    Ok(())
-}
-
 fn parse_num(s: &str) -> Result<u16> {
     let s = s.trim();
     let v = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -141,8 +80,8 @@ fn cmd_list() -> Result<()> {
         println!("No DDC/CI-capable monitors found.");
     }
     for (n, mut d) in displays.into_iter().enumerate() {
-        println!("[{n}] {}", describe(&d));
-        match d.handle.get_vcp_feature(INPUT_SELECT) {
+        println!("[{n}] {}", ddc::describe(&d));
+        match d.handle.get_vcp_feature(ddc::INPUT_SELECT) {
             Ok(v) => println!(
                 "     input select (VCP 0x60): current = 0x{:02X} ({})   raw sh=0x{:02X} sl=0x{:02X}",
                 v.value(),
@@ -158,8 +97,6 @@ fn cmd_list() -> Result<()> {
 
 fn cmd_run() -> Result<()> {
     let cfg = load_config()?;
-    let hotkey = HotKey::from_str(&cfg.hotkey)
-        .map_err(|e| anyhow!("bad hotkey {:?}: {e}", cfg.hotkey))?;
 
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::new().build();
@@ -170,37 +107,14 @@ fn cmd_run() -> Result<()> {
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
     }
 
-    let manager = GlobalHotKeyManager::new().map_err(|e| anyhow!("hotkey manager: {e}"))?;
-    manager
-        .register(hotkey)
-        .map_err(|e| anyhow!("could not register {:?} (already taken by another app?): {e}", cfg.hotkey))?;
+    // Registered on the event loop's thread before the loop starts: both
+    // platforms deliver hotkey events to the thread that took the registration.
+    let mut hotkeys = hotkey::HotkeyController::new()?;
+    hotkeys.apply(&cfg.hotkey)?;
 
-    let id = hotkey.id();
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
-        // Fire on release so the keys are up before the keyboard changes hosts.
-        if ev.id != id || ev.state != HotKeyState::Released {
-            return;
-        }
-        if BUSY.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let cfg = cfg.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(cfg.delay_ms));
-            match switch(&cfg) {
-                Ok(()) => log(&format!("switched input to 0x{:X}", cfg.target_input)),
-                Err(e) => log(&format!("switch failed: {e:#}")),
-            }
-            // Ignore stray repeats while the monitor re-syncs.
-            thread::sleep(Duration::from_millis(1000));
-            BUSY.store(false, Ordering::SeqCst);
-        });
-    }));
-
-    log(&format!("monswitch running; hotkey = {}", hotkey.into_string()));
+    log(&format!("monswitch running; hotkey = {}", cfg.hotkey));
     event_loop.run(move |_event, _, control_flow| {
-        let _keep_alive = &manager;
+        let _keep_alive = &hotkeys;
         *control_flow = ControlFlow::Wait;
     })
 }
@@ -240,12 +154,12 @@ fn main() {
             .and_then(|s| parse_num(s))
             .and_then(|v| {
                 let pattern = load_config().ok().and_then(|c| c.monitor);
-                let mut mon = find_monitor(pattern.as_deref())?;
-                mon.handle.set_vcp_feature(INPUT_SELECT, v)?;
-                println!("input set to 0x{v:02X} on {}", describe(&mon));
+                let mut mon = ddc::find_monitor(pattern.as_deref())?;
+                mon.handle.set_vcp_feature(ddc::INPUT_SELECT, v)?;
+                println!("input set to 0x{v:02X} on {}", ddc::describe(&mon));
                 Ok(())
             }),
-        Some("switch") => load_config().and_then(|c| switch(&c)),
+        Some("switch") => load_config().and_then(|c| ddc::apply(&c)),
         Some("config") => {
             println!("{}", config::config_path().display());
             Ok(())

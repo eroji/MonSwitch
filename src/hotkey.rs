@@ -1,0 +1,189 @@
+//! The global hotkey, registered for the life of the process and swappable at
+//! runtime.
+//!
+//! The settings windows need two things the CLI never did: to change the combo
+//! while the app is running, and to let go of it while the user records a new
+//! one. Both are the manager's job, so it lives here instead of inline in the
+//! event loop, and the release handler it installs reads the live combo from a
+//! shared cell rather than capturing one hotkey for good.
+
+use crate::{ddc, log};
+use anyhow::{Result, anyhow};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+use monswitch::config::{self, LoadStatus};
+use monswitch::keycombo::KeyCombo;
+use std::{
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+/// What the handler must ignore: no combo is live. A real id is
+/// `(modifiers << 16) | key_code`, nowhere near this.
+const NO_HOTKEY: u32 = u32::MAX;
+
+/// The wait after a switch before another press counts again, long enough for
+/// the monitor to re-sync and the keyboard to land on the other machine.
+const REARM: Duration = Duration::from_millis(1000);
+
+/// The state the process-wide handler reads. `global-hotkey` keeps its handler
+/// in a `OnceCell`, so it can be installed once and cannot capture `self`; the
+/// live id and the busy flag are how it stays in step with the controller.
+struct Live {
+    /// Id of the registered hotkey, [`NO_HOTKEY`] while suspended.
+    id: AtomicU32,
+    /// Set while a switch is running or still settling, so a held combo cannot
+    /// fire twice.
+    busy: AtomicBool,
+}
+
+/// Owns the hotkey registration. Keep one alive for the process, created on the
+/// thread that runs the event loop.
+pub struct HotkeyController {
+    manager: GlobalHotKeyManager,
+    /// The last combo that registered successfully: what `resume` puts back.
+    registered: Option<HotKey>,
+    live: Arc<Live>,
+}
+
+impl HotkeyController {
+    /// Create the manager and install the release handler.
+    pub fn new() -> Result<Self> {
+        let manager = GlobalHotKeyManager::new().map_err(|e| anyhow!("hotkey manager: {e}"))?;
+        let live = Arc::new(Live {
+            id: AtomicU32::new(NO_HOTKEY),
+            busy: AtomicBool::new(false),
+        });
+
+        let handler = Arc::clone(&live);
+        GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+            // Fire on release so the keys are up before the keyboard changes
+            // hosts, and ignore anything that is not the combo on screen.
+            if ev.id != handler.id.load(Ordering::SeqCst) || ev.state != HotKeyState::Released {
+                return;
+            }
+            if handler.busy.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let live = Arc::clone(&handler);
+            thread::spawn(move || {
+                // The press follows the file on disk: both UIs save before they
+                // report a change, so a hotkey and a delay the user did not save
+                // cannot fire. `load_status` is used rather than the CLI's
+                // `load_config` because writing a template is never the right
+                // answer to a key press.
+                let cfg = match config::load_status() {
+                    LoadStatus::Ok(cfg) => Some(cfg),
+                    LoadStatus::Missing(path) => {
+                        log(&format!("switch failed: no config at {}", path.display()));
+                        None
+                    }
+                    LoadStatus::Invalid(path, msg) => {
+                        log(&format!("switch failed: parsing {}: {msg}", path.display()));
+                        None
+                    }
+                };
+                if let Some(cfg) = cfg {
+                    // The grace period the config asks for, so the keys are up
+                    // before the USB hub moves.
+                    thread::sleep(Duration::from_millis(cfg.delay_ms));
+                    match ddc::apply(&cfg) {
+                        Ok(()) => log(&format!("switched input to 0x{:X}", cfg.target_input)),
+                        Err(e) => log(&format!("switch failed: {e:#}")),
+                    }
+                    // Ignore stray repeats while the monitor re-syncs.
+                    thread::sleep(REARM);
+                }
+                live.busy.store(false, Ordering::SeqCst);
+            });
+        }));
+
+        Ok(HotkeyController {
+            manager,
+            registered: None,
+            live,
+        })
+    }
+
+    /// Register `spec`, keeping whatever was working if the new combo is
+    /// refused. Taking the old one out first is what frees the keys and stops
+    /// two combos from firing for the same press.
+    ///
+    /// A successful call also ends a `suspend`: the combo the user just saved is
+    /// the one they want live.
+    pub fn apply(&mut self, spec: &str) -> Result<()> {
+        // `keycombo` first: its error names the token that is wrong, where the
+        // crate's own parse error only says it could not recognise the string.
+        let combo = KeyCombo::parse(spec).map_err(|e| anyhow!("bad hotkey {spec:?}: {e}"))?;
+        let next =
+            HotKey::from_str(&combo.spec()).map_err(|e| anyhow!("bad hotkey {spec:?}: {e}"))?;
+
+        let previous = self.registered.take();
+        if let Some(previous) = previous {
+            // Unregistering can only fail because it is already gone, which is
+            // the state wanted here.
+            let _ = self.manager.unregister(previous);
+        }
+
+        match self.manager.register(next) {
+            Ok(()) => {
+                self.set_live(next);
+                log(&format!("hotkey registered: {}", next.into_string()));
+                Ok(())
+            }
+            Err(e) => {
+                // Put back what was working before reporting the failure.
+                if let Some(previous) = previous
+                    && self.manager.register(previous).is_ok()
+                {
+                    self.set_live(previous);
+                    log(&format!(
+                        "kept hotkey {} after {spec:?} was refused",
+                        previous.into_string()
+                    ));
+                }
+                Err(anyhow!(
+                    "could not register {spec:?} (already taken by another app?): {e}"
+                ))
+            }
+        }
+    }
+
+    /// Give up the hotkey so a capture field sees the keystrokes. The combo is
+    /// remembered for `resume`.
+    pub fn suspend(&mut self) {
+        if let Some(registered) = self.registered {
+            let _ = self.manager.unregister(registered);
+        }
+        self.live.id.store(NO_HOTKEY, Ordering::SeqCst);
+    }
+
+    /// Re-register the last combo that worked, after a capture. A no-op when
+    /// there is nothing to restore or it is already live.
+    pub fn resume(&mut self) -> Result<()> {
+        let Some(registered) = self.registered else {
+            return Ok(());
+        };
+        if self.live.id.load(Ordering::SeqCst) == registered.id() {
+            return Ok(());
+        }
+        self.manager.register(registered).map_err(|e| {
+            anyhow!(
+                "could not restore {} (taken by another app while the capture was open?): {e}",
+                registered.into_string()
+            )
+        })?;
+        self.live.id.store(registered.id(), Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Make `hotkey` the registration the handler acts on.
+    fn set_live(&mut self, hotkey: HotKey) {
+        self.registered = Some(hotkey);
+        self.live.id.store(hotkey.id(), Ordering::SeqCst);
+    }
+}
