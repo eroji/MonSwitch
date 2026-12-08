@@ -5,9 +5,12 @@
 // both places: the .rc names the controls and Rust looks them up by id at
 // runtime, so a mismatch compiles fine and then finds no control.
 //
-// The version numbers are not read from Cargo.toml, because nothing here parses
-// it: they are a second place to bump on a release (or, better, to delete by
-// passing them to embed-resource as -D macros from build.rs).
+// The four version values below are literals because windres cannot receive a
+// preprocessor macro from the command line (quote arguments lose their quotes,
+// and only the preprocessor expands macros, not the resource parser). Instead of
+// machinery, build.rs reads this file and refuses to build when the literals do
+// not match CARGO_PKG_VERSION, so a release still bumps one line in Cargo.toml
+// and Explorer's Properties pane cannot drift from what was compiled.
 
 #include <windows.h>
 
@@ -80,8 +83,8 @@ BEGIN
 END
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION 0,2,1,0
+ PRODUCTVERSION 0,2,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -93,11 +96,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "monswitch"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "0.2.1.0"
             VALUE "InternalName", "monswitch.exe"
             VALUE "OriginalFilename", "monswitch.exe"
             VALUE "ProductName", "monswitch"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "0.2.1.0"
         END
     END
     BLOCK "VarFileInfo"
