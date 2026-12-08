@@ -32,11 +32,11 @@ first launch with `xattr -dr com.apple.quarantine /Applications/Monswitch.app`
 
 | Command | What it does |
 |---|---|
+| `monswitch` | Opens the tray app; press the hotkey to switch |
 | `monswitch list` | Lists the monitors it can see and the current Input Select (VCP 0x60) value |
 | `monswitch set 0x0F` | Switches the input right away (good for testing values) |
 | `monswitch switch` | Does exactly what the hotkey does, once |
 | `monswitch config` | Prints the config file path |
-| `monswitch` | Runs in the background and listens for the hotkey |
 
 The first time it runs, it writes a config template here:
 
@@ -45,7 +45,38 @@ The first time it runs, it writes a config template here:
 
 Logs are written to `monswitch.log` in the same folder.
 
+## Settings
+
+`monswitch` starts in the tray (Windows) or the menu bar (macOS) and stays there, so the
+hotkey keeps working with no window open. The tray menu has **Settings…**, **Switch now**
+and **Quit**; closing the window only hides it. Launching it a second time raises the
+window of the copy that is already running instead of competing for the hotkey.
+
+The window is the whole configuration; the config file is just where it is stored.
+
+- **Monitor** — only shown when more than one DDC-capable display is present. Picking one
+  stores a short unique part of its model name.
+- **Current input** — read live from VCP 0x60. It is information, not a setting.
+- **Target input** — the inputs the monitor says it has, labelled
+  `0x0F DisplayPort-1`, `0x11 HDMI-1`, `0x12 HDMI-2`, `0x1A USB-C`. If the monitor does not
+  publish that list, the field is free text: type the value (hex or decimal).
+- **Hotkey** — click the field and press the combination you want. Esc cancels. The old
+  hotkey is released while the field has focus, so pressing the old combo does not switch
+  the monitor mid-capture. A combination another app already owns is refused, and the
+  previous one keeps working.
+- **Advanced** — `delay_ms` and the `pre_writes` list, in the compact form
+  `0xE7=0x01, 0xE8=0x02` (empty for none).
+- **Save** writes the config file and re-registers the hotkey. **Reset** rewrites the
+  shipped template after asking, which is the way out of a config file that no longer
+  parses.
+
+Startup problems — a missing or unparseable config, target input `0`, a hotkey another app
+owns — open the window with the reason in the status line instead of exiting silently.
+
 ## Config
+
+The window writes this file for you; edit it by hand only for things the window does not
+show.
 
 ```toml
 hotkey = "ctrl+alt+shift+KeyM"   # same physical keys on both machines
@@ -59,9 +90,34 @@ delay_ms = 150
 # value = 0x01
 ```
 
+Windows may warn about `monswitch.exe` the first time — it is unsigned and new, which is
+what SmartScreen reacts to. Allow it once, or sign the binary.
+
 ## Start at login
 
 - **Windows:** put a shortcut to `monswitch.exe` in `shell:startup`. It's a GUI-subsystem
   binary, so no console window opens.
 - **macOS:** use a LaunchAgent in `~/Library/LaunchAgents/` with `RunAtLoad` and `KeepAlive`
   pointing at `/Applications/Monswitch.app/Contents/MacOS/monswitch`. It runs without a Dock icon.
+
+## Manual checklist
+
+Run this on each machine after installing a build; nothing in CI can click a control.
+
+1. Start it with no config: the window opens, says there is no config, and Save refuses
+   until a target input is picked.
+2. Pick the other machine's input, press a hotkey, Save. The hotkey works immediately and
+   after a relaunch.
+3. Close the window: the tray/menu-bar item stays, the hotkey still works. **Quit** exits.
+4. Launch it again while running: the existing window comes up, no second tray icon, no
+   "hotkey taken" error.
+5. Unplug the monitor or let it sleep, press the hotkey: the status line says the write
+   failed, the app keeps running, and the hotkey works when the monitor is back.
+6. Put a different app on the hotkey you want: Save reports it and the previous combo keeps
+   working.
+7. Break the config by hand (`bogus = 1`), restart: the window names the key, Reset rewrites
+   the template, Save works again.
+8. Focus the hotkey field and press the live combo: the monitor must not switch; Esc puts
+   the old combo back.
+
+## Platform behaviour you should know
