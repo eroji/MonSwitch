@@ -1,6 +1,6 @@
 [package]
 name = "monswitch"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "Global hotkey that switches a monitor's input over DDC/CI (Windows + macOS)"
 
@@ -18,9 +18,11 @@ toml = "1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
-# Build-time only: embeds icon.ico and the version strings in the .exe. Adds
-# nothing to the binary or to macOS builds.
-[target.'cfg(windows)'.build-dependencies]
+# Not target-gated on purpose: Cargo resolves cfg() in build-dependencies
+# against the *host*, so `cfg(windows)` would drop it when cross-compiling to
+# Windows from Linux or macOS. build.rs exits early on non-Windows targets, so
+# the only cost is compiling the helper crate.
+[build-dependencies]
 winresource = "0.1"
 
 [profile.release]
