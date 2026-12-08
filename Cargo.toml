@@ -6,14 +6,22 @@ description = "Global hotkey that switches a monitor's input over DDC/CI (Window
 
 [dependencies]
 anyhow = "1"
+dirs = "7"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+# The windowing and DDC crates are gated to the two OSes this binary supports,
+# not because main.rs is conditional but because Cargo builds every dependency
+# for the library target too: ungated, `cargo test --lib` on Linux has to compile
+# tao -> winit -> libdbus-sys, which needs dbus/GTK headers no CI image has. The
+# pure logic in src/lib.rs uses none of them, so gating keeps the lib testable
+# anywhere while the binary is unchanged where it actually runs.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # Only the backends we want: WinAPI on Windows, IOAVService on macOS.
 # (The default "nvapi" backend would list the same monitor a second time on NVIDIA cards.)
 ddc-hi = { version = "0.4.1", default-features = false, features = ["ddc-winapi", "ddc-macos"] }
-dirs = "7"
 global-hotkey = "0.11"
-serde = { version = "1", features = ["derive"] }
 tao = "0.38"
-toml = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
@@ -24,6 +32,9 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 # the only cost is compiling the helper crate.
 [build-dependencies]
 winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.release]
 opt-level = "z"

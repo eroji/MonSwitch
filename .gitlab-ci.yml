@@ -40,6 +40,14 @@ workflow:
 
 stages: [build]
 
+# Pure logic on the shared runner: no DDC backend, no window server, no Xcode.
+# Same rust image as build:windows so the two cannot drift.
+test:
+  stage: build
+  image: rust:1-slim
+  script:
+    - cargo test --locked --lib
+
 build:macos:
   stage: build
   tags: [macos]
