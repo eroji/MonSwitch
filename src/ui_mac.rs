@@ -191,13 +191,16 @@ struct State {
     /// The one sweep of the desk this process has done, once it has answered. The
     /// controls are filled from here and from the job that brings it through the
     /// same `apply_desk`, so a sweep that finished before the window had a popup to
-    /// fill is not a sweep the window pays for again.
+    /// fill is not a sweep the window pays for again. Picking another monitor in the
+    /// popup drops it, because it describes the panel the popup named before that
+    /// choice, and so does the Refresh button, which is how the user asks for a desk
+    /// that changed after the app started.
     desk: Option<ddc::Desk>,
     /// Is that sweep in flight? Two at once is the mistake this change exists not
     /// to make: the sweep the launch began and the one a window shown a moment later
-    /// would queue behind it, both reading every panel's capability string. A window
-    /// opened once the first has answered does read again - that is what showing it
-    /// is for, something was just plugged in - and its result replaces this.
+    /// would queue behind it, both reading every panel's capability string. A stored
+    /// answer is the other half of not making it, so no show after the first one
+    /// asks again.
     desk_reading: bool,
     /// A combo the user captured and has not saved yet.
     capture: Option<KeyCombo>,
@@ -331,6 +334,19 @@ define_class!(
             // of `State` has to be over before an alert runs its modal loop.
             let problem = self.save();
             self.report(problem);
+        }
+
+        /// The Refresh button: read the desk again, for a panel that was plugged in
+        /// or switched after this process started.
+        #[unsafe(method(refresh:))]
+        fn refresh_clicked(&self, _sender: &NSButton) {
+            // The same borrow shape as `show_window`: nothing below pumps messages,
+            // so this borrow cannot be re-entered while it is held.
+            let mut state = self.ivars().state.borrow_mut();
+            // Same as the Windows dialog: drop the stored sweep so `read_desk` will
+            // ask again, and let it refuse on its own if a sweep is already in flight.
+            state.desk = None;
+            self.read_desk(&mut state);
         }
 
         #[unsafe(method(showSettings:))]
@@ -889,6 +905,10 @@ impl App {
         buttons.setSpacing(FIELD_SPACING);
         buttons.setAlignment(NSLayoutAttribute::LastBaseline);
         buttons.setTranslatesAutoresizingMaskIntoConstraints(false);
+        // Refresh goes left of Save, the slot the removed Reset button used. It is
+        // an ordinary button: the read it starts says what it is doing in the
+        // controls themselves, so there is nothing to put in a status line.
+        buttons.addArrangedSubview(&push_button(mtm, "Refresh", sel!(refresh:), self));
         // Save is the default button: Return in any field except the capture,
         // which takes the key for itself, means save.
         let save = push_button(mtm, "Save", sel!(save:), self);
@@ -1216,13 +1236,13 @@ impl App {
     }
 
     /// The menu bar item's Settings…, and a second launch's request to show
-    /// itself: bring the window up and read the desk again.
+    /// itself: bring the window up.
     ///
-    /// Reading again on show is the difference between a window that reflects the
-    /// desk and one that remembers it: the usual reason to open it is that
-    /// something was just plugged in or switched. What it does not do is start a
-    /// second sweep while the launch one is still waiting on a panel - that read
-    /// answers this window too.
+    /// Not a re-read: the launch's sweep is the answer this window shows, and a
+    /// hidden window that comes back has nothing new to ask the panels for. What
+    /// `read_desk` does here is the retry for a start that never answered - a sweep
+    /// that failed stores nothing - and a show that lands while the launch sweep is
+    /// still waiting on a panel is served by that sweep.
     fn show_window(&self) {
         self.order_front();
         let mut state = self.ivars().state.borrow_mut();
@@ -1433,7 +1453,13 @@ impl App {
     /// sweep already running is not started again: it is the same question, already
     /// asked, and its answer fills these controls whenever it lands.
     fn read_desk(&self, state: &mut State) {
-        if state.desk_reading {
+        // One sweep per process, plus one whenever the Refresh button asks for it.
+        // Once an answer is stored, every later show is the same desk, and what sits
+        // behind that answer is a capability read of every panel - seconds on a panel
+        // that answers slowly, for a window that was only hidden. A sweep that failed
+        // stores nothing, so the next show is the retry: a panel still waking up at
+        // login gets a second chance without a restart.
+        if state.desk.is_some() || state.desk_reading {
             return;
         }
         state.desk_reading = true;
@@ -1453,9 +1479,9 @@ impl App {
     fn read_targets(&self, state: &mut State) {
         self.mark_targets(READING_INPUTS);
         // The stored sweep describes the panel the popup named before this choice,
-        // so it is no longer the answer to "what is the desk like": a later fill
-        // reads the desk again rather than showing this panel's list beside the
-        // other panel's readings.
+        // so it is no longer the answer to "what is the desk like": the next show
+        // reads the desk again rather than filling the controls from this panel's
+        // list beside the other panel's readings.
         state.desk = None;
         let pattern = state.cfg.monitor.clone();
         self.spawn_job(state, move || {

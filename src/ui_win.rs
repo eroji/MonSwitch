@@ -102,6 +102,7 @@ const IDC_CURRENT: c_int = 1002;
 const IDC_TARGET: c_int = 1003;
 const IDC_HOTKEY: c_int = 1004;
 const IDC_SAVE: c_int = 1007;
+const IDC_REFRESH: c_int = 1008;
 const IDC_AUTOSTART: c_int = 1011;
 
 /// The tray icon's callback; its `lParam` carries the mouse message.
@@ -201,14 +202,16 @@ struct App {
     /// The one sweep of the desk this process has done, once it has answered.
     /// The controls are filled from here, and from the job that brings it, through
     /// the same `apply_desk` - so a sweep that finished while the window was closed
-    /// is not a sweep the window has to pay for again to fill itself.
+    /// is not a sweep the window has to pay for again to fill itself. Picking
+    /// another monitor in the combo drops it, because it describes the panel the
+    /// combo named before that choice, and so does the Refresh button, which is
+    /// how the user asks for a desk that changed after the app started.
     desk: Option<ddc::Desk>,
     /// Is that sweep in flight? Two at once is the mistake this whole change is
     /// about not making: the sweep the login start began and the one a window shown
     /// a second later would queue behind it, both reading every panel's capability
-    /// string. A window opened once the first has answered does read again - that
-    /// is what a show is for, something was just plugged in - and its result
-    /// replaces the stored one.
+    /// string. A stored answer is the other half of not making it, so no show after
+    /// the first one asks again.
     desk_reading: bool,
     /// A combo the user captured and has not saved yet.
     capture: Option<KeyCombo>,
@@ -658,16 +661,16 @@ unsafe extern "system" fn dialog_proc(
         }
         WM_SHOW_SETTINGS => {
             show_settings(dialog);
-            // Reading again on show is the difference between a dialog that
-            // reflects the desk and one that remembers it: the usual reason to
-            // open it is that something was just plugged in or switched. One
-            // sweep does that now, where it used to take two - and a show that
-            // lands while the launch sweep is still waiting on a panel is served
-            // by the sweep that is already running, because a second one would
-            // answer the same questions in the same order. The login entry is
-            // deliberately not re-read here: it is read once at
-            // `WM_INITDIALOG`, and an unticked-but-unsaved box then survives a
-            // hide/show like an unsaved edit does.
+            // Not a re-read: the launch's sweep is the answer this dialog shows,
+            // and a hidden window that comes back has nothing new to ask the
+            // panels for. This call is the retry for a start that never answered
+            // - a sweep that failed stores nothing, so showing the dialog is where
+            // it is asked again - and a show that lands while the launch sweep is
+            // still waiting on a panel is served by the sweep that is already
+            // running, because a second one would answer the same questions in the
+            // same order. The login entry is deliberately not re-read here: it is
+            // read once at `WM_INITDIALOG`, and an unticked-but-unsaved box then
+            // survives a hide/show like an unsaved edit does.
             if let Some(app) = app_mut(dialog) {
                 read_desk(app, dialog);
             }
@@ -794,6 +797,17 @@ unsafe fn command(dialog: HWND, wparam: WPARAM) -> LRESULT {
                     app.cfg.monitor = entry.pattern.clone();
                 }
                 read_targets(app, dialog);
+            }
+            None
+        }
+        // A fresh sweep of the desk on demand: the stored answer is dropped first,
+        // because `read_desk` deliberately does not start a second sweep while one
+        // is stored - that is what makes restoring the window free. Nothing is
+        // reported when it works: the controls say "reading…" and then the answer.
+        (IDC_REFRESH, _) => {
+            if let Some(app) = app_mut(dialog) {
+                app.desk = None;
+                read_desk(app, dialog);
             }
             None
         }
@@ -1229,7 +1243,13 @@ unsafe fn switch_now(app: &mut App, dialog: HWND) -> Option<String> {
 /// sweep already running is not started again: it is the same question, already
 /// asked, and its answer fills these controls whenever it lands.
 unsafe fn read_desk(app: &mut App, dialog: HWND) {
-    if app.desk_reading {
+    // One sweep per process, plus one whenever the Refresh button asks for it. Once
+    // an answer is stored, every later show is the same desk, and what sits behind
+    // that answer is a capability read of every panel - seconds on a panel that
+    // answers slowly, for a window that was only hidden. A sweep that failed stores
+    // nothing, so the next show is the retry: a panel still waking up at login gets
+    // a second chance without a restart.
+    if app.desk.is_some() || app.desk_reading {
         return;
     }
     app.desk_reading = true;
@@ -1251,9 +1271,9 @@ unsafe fn read_desk(app: &mut App, dialog: HWND) {
 unsafe fn read_targets(app: &mut App, dialog: HWND) {
     mark_targets(dialog, READING_INPUTS);
     // The stored sweep describes the panel the combo named before this choice, so
-    // it is no longer the answer to "what is the desk like": the next fill that
-    // wants both controls reads the desk again rather than showing this panel's
-    // list beside the other panel's readings.
+    // it is no longer the answer to "what is the desk like": the next show reads the
+    // desk again rather than filling these controls from this panel's list beside
+    // the other panel's readings.
     app.desk = None;
     let pattern = app.cfg.monitor.clone();
     spawn_job(app, dialog, move || {
