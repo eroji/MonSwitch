@@ -840,10 +840,10 @@ pub fn caps_report() -> Result<()> {
         println!("No DDC/CI-capable monitors found.");
     }
     for (n, d) in displays.iter_mut().enumerate() {
-        // Each entry is one timed attempt: how long the call took and the bytes
-        // or the rendered error it answered with. The error is stringified here
-        // because `ddc_hi::Error` is not `Clone` and the list is printed later.
-        let mut attempts: Vec<(Duration, std::result::Result<Vec<u8>, String>)> = Vec::new();
+        // Printed before the first request so a panel that blocks for its whole
+        // timeout still shows which one is being probed: on macOS that is the
+        // difference between "hung" and "waiting on the wire".
+        println!("[{n}] {}", describe(d, None));
         for attempt in 1..=3 {
             if attempt > 1 {
                 // A short gap so a panel still chewing on the previous request
@@ -853,36 +853,19 @@ pub fn caps_report() -> Result<()> {
             // `Instant` straddles only the DDC call; formatting never counts.
             let start = Instant::now();
             let outcome = d.handle.capabilities_string().map_err(|e| e.to_string());
-            attempts.push((start.elapsed(), outcome));
-        }
-
-        // The header like `list`'s, with the model from the first attempt that
-        // got a string; a panel that never answered prints `describe` bare.
-        let first_ok = attempts.iter().find_map(|(_, r)| r.as_ref().ok());
-        println!(
-            "[{n}] {}",
-            describe(
-                d,
-                first_ok
-                    .and_then(|bytes| caps::model_name(bytes))
-                    .as_deref()
-            )
-        );
-
-        for (i, (elapsed, outcome)) in attempts.iter().enumerate() {
-            let ms = elapsed.as_millis();
+            let ms = start.elapsed().as_millis();
             match outcome {
                 Ok(bytes) => {
-                    println!("  attempt {}: {} bytes in {ms} ms", i + 1, bytes.len());
-                    print_wrapped("ascii", &escape_ascii(bytes));
-                    print_wrapped("hex", &hex_bytes(bytes));
+                    println!("  attempt {attempt}: {} bytes in {ms} ms", bytes.len());
+                    print_wrapped("ascii", &escape_ascii(&bytes));
+                    print_wrapped("hex", &hex_bytes(&bytes));
                     // Parser verdict next to the raw bytes, so an operator can
                     // see whether `model(...)`/`60(...)` were read as they look.
                     println!(
                         "  model: {}",
-                        caps::model_name(bytes).as_deref().unwrap_or("none")
+                        caps::model_name(&bytes).as_deref().unwrap_or("none")
                     );
-                    let values = caps::parse_input_values(bytes);
+                    let values = caps::parse_input_values(&bytes);
                     // Decimals, matching how the bytes look to a human counting
                     // hex by hand: the operator compares this against `60(...)`.
                     let listed: Vec<String> = values.iter().map(|v| v.to_string()).collect();
@@ -893,7 +876,7 @@ pub fn caps_report() -> Result<()> {
                     };
                     println!("  inputs: {inputs}");
                 }
-                Err(e) => println!("  attempt {attempt}: {e} after {ms} ms", attempt = i + 1),
+                Err(e) => println!("  attempt {attempt}: {e} after {ms} ms"),
             }
         }
     }
