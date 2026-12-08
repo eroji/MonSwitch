@@ -39,8 +39,8 @@ delay_ms = 0
 # value = 0x01
 "#;
 
-/// The commented default config file: what the CLI writes on a first run, and
-/// what a UI's "reset" should go back to.
+/// The commented default config file: what the CLI writes on a first run, so a
+/// fresh install arrives with every key and what it means already spelled out.
 pub fn template() -> &'static str {
     TEMPLATE
 }
@@ -80,9 +80,10 @@ fn default_delay() -> u64 {
 }
 
 impl Default for Config {
-    /// The template's own values (the comments there explain each one), so a
-    /// "reset" in a UI lands on exactly what the CLI would have written.
-    /// `target_input` is 0, i.e. deliberately not usable until it is set.
+    /// The template's own values (the comments there explain each one), so what the
+    /// app falls back on when the file is missing or unparsable is exactly what the
+    /// CLI would have written. `target_input` is 0, i.e. deliberately not usable
+    /// until it is set.
     fn default() -> Self {
         Config {
             hotkey: "ctrl+alt+shift+KeyM".into(),

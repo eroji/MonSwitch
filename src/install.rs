@@ -36,7 +36,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FALSE,
     GetLastError, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WIN32_ERROR,
 };
-use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+use windows_sys::Win32::Storage::FileSystem::{
+    DeleteFileW, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW,
+};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
 };
@@ -134,6 +136,21 @@ pub fn install() -> Result<()> {
     })?;
     log(&format!("installed {source} as {}", installed.display()));
 
+    // A mark left on the copy would make SmartScreen stop the first launch - and,
+    // worse, the login start - so it is cleared here, once, where the user asked
+    // for the install. It is not a failure: a mark that will not go is a warning
+    // on the next launch, not a reason to undo a copied file.
+    match unblock(&installed) {
+        Ok(true) => {
+            log("cleared the downloaded-file mark; Windows will not warn on the first launch")
+        }
+        Ok(false) => {}
+        Err(e) => log(&format!(
+            "the downloaded-file mark was left on {}: {e}",
+            installed.display()
+        )),
+    }
+
     // What went wrong after the copy, kept to be said once at the end, after
     // everything that could still work has been reported.
     let mut problems: Vec<String> = Vec::new();
@@ -182,6 +199,32 @@ pub fn install() -> Result<()> {
         bail!("{}", problems.join("\n"));
     }
     Ok(())
+}
+
+/// Clear the `Zone.Identifier` stream that marks a file as downloaded, the same
+/// thing Explorer's **Unblock** checkbox does. `fs::copy` carries alternate data
+/// streams along with the file, so without this the installed copy still holds
+/// the browser's mark and SmartScreen stops the first launch with "Windows
+/// protected your PC" - for a program the user has just asked to install.
+///
+/// `Ok(true)` means a mark was there and is gone, `Ok(false)` that there was
+/// nothing to clear (a build from source, or a reinstall over an already
+/// unblocked copy). A missing stream is `DeleteFileW` answering
+/// `ERROR_FILE_NOT_FOUND`, which is the success case spelt the long way.
+fn unblock(path: &Path) -> io::Result<bool> {
+    // `DeleteFileW` takes a stream as `file:stream`, which is the documented way
+    // to remove one without touching the file itself.
+    let stream = wide(&format!("{}:Zone.Identifier", path.display()));
+    if unsafe { DeleteFileW(stream.as_ptr()) } != FALSE {
+        return Ok(true);
+    }
+    match unsafe { GetLastError() } {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        other => Err(io::Error::other(format!(
+            "could not clear the downloaded-file mark: {}",
+            win32(other)
+        ))),
+    }
 }
 
 /// Take the install back: the login entry and the Start-menu entry go now, the

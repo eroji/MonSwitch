@@ -102,7 +102,6 @@ const IDC_CURRENT: c_int = 1002;
 const IDC_TARGET: c_int = 1003;
 const IDC_HOTKEY: c_int = 1004;
 const IDC_SAVE: c_int = 1007;
-const IDC_RESET: c_int = 1008;
 const IDC_AUTOSTART: c_int = 1011;
 
 /// The tray icon's callback; its `lParam` carries the mouse message.
@@ -311,7 +310,7 @@ impl App {
     /// Fill the monitor combo, selecting the panel the config names.
     unsafe fn fill_monitors(&mut self, dialog: HWND) {
         // Entries this method added itself, not the enumeration: a refresh that
-        // reuses the list (Reset) would otherwise append another copy of each.
+        // reuses the list would otherwise append another copy of each.
         self.displays
             .retain(|d| d.label != ddc::AUTO_LABEL && !d.label.ends_with(" (not connected)"));
 
@@ -774,52 +773,31 @@ unsafe fn command(dialog: HWND, wparam: WPARAM) -> LRESULT {
     // as a dialog after the borrow below is gone: `MessageBoxW` runs its own message
     // loop, so a `WM_JOBS` or a second click handled inside that loop would find
     // `App` borrowed twice if the box were shown from the arm itself.
-    let problem = if id == IDC_RESET {
-        // The prompt runs before `App` is borrowed at all: a Quit handled inside
-        // that loop frees the state, and `app_mut` afterwards is what notices.
-        let text = wide(&format!(
-            "Reset {APP_TITLE} to its default settings? Your current config is replaced."
-        ));
-        let title = wide(APP_TITLE);
-        if MessageBoxW(
-            dialog,
-            text.as_ptr(),
-            title.as_ptr(),
-            MB_YESNO | MB_ICONQUESTION,
-        ) == IDYES
-        {
-            app_mut(dialog).and_then(|app| reset(app, dialog))
-        } else {
+    //
+    // Nothing below pumps messages while `app` is alive: the dialogs this match
+    // hands back are shown after it, by the caller.
+    let problem = match (id, code) {
+        (IDC_SAVE, _) => app_mut(dialog).and_then(|app| save(app, dialog)),
+        // Esc puts the window away. The X is `WM_CLOSE` and quits; a key that
+        // ended the process from inside a text field would be a trap.
+        (IDCANCEL, _) => app_mut(dialog).and_then(|app| hide(app, dialog, false)),
+        // Another monitor is another input list, so the two reads that fill
+        // that control are done again. The combo's items are not: the sweep
+        // that filled them named every panel here already.
+        (IDC_MONITOR, CBN_SELCHANGE) => {
+            if let Some(app) = app_mut(dialog) {
+                let idx = SendDlgItemMessageW(dialog, IDC_MONITOR, CB_GETCURSEL, 0, 0);
+                if let Some(entry) = (idx >= 0).then(|| app.displays.get(idx as usize)).flatten() {
+                    // `None` is a real choice: the panels here cannot be told
+                    // apart by name, so the config saves nothing and
+                    // `find_monitor` probes.
+                    app.cfg.monitor = entry.pattern.clone();
+                }
+                read_targets(app, dialog);
+            }
             None
         }
-    } else {
-        // Nothing below pumps messages while `app` is alive: the dialogs this match
-        // hands back are shown after it, by the caller.
-        match (id, code) {
-            (IDC_SAVE, _) => app_mut(dialog).and_then(|app| save(app, dialog)),
-            // Esc puts the window away. The X is `WM_CLOSE` and quits; a key that
-            // ended the process from inside a text field would be a trap.
-            (IDCANCEL, _) => app_mut(dialog).and_then(|app| hide(app, dialog, false)),
-            // Another monitor is another input list, so the two reads that fill
-            // that control are done again. The combo's items are not: the sweep
-            // that filled them named every panel here already.
-            (IDC_MONITOR, CBN_SELCHANGE) => {
-                if let Some(app) = app_mut(dialog) {
-                    let idx = SendDlgItemMessageW(dialog, IDC_MONITOR, CB_GETCURSEL, 0, 0);
-                    if let Some(entry) =
-                        (idx >= 0).then(|| app.displays.get(idx as usize)).flatten()
-                    {
-                        // `None` is a real choice: the panels here cannot be told
-                        // apart by name, so the config saves nothing and
-                        // `find_monitor` probes.
-                        app.cfg.monitor = entry.pattern.clone();
-                    }
-                    read_targets(app, dialog);
-                }
-                None
-            }
-            _ => return FALSE as LRESULT,
-        }
+        _ => return FALSE as LRESULT,
     };
     report(dialog, problem);
     TRUE as LRESULT
@@ -912,49 +890,6 @@ unsafe fn save(app: &mut App, dialog: HWND) -> Option<String> {
             }
         }
     }
-}
-
-/// Rewrite the shipped template and read it back: the way out of a
-/// hand-corrupted file without leaving the app. As in `save`, the answer is the
-/// failure to show modally, and silence means it worked.
-unsafe fn reset(app: &mut App, dialog: HWND) -> Option<String> {
-    let path = config::config_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(&path, config::template()) {
-        return Some(format!("could not write {}: {e}", path.display()));
-    }
-    let fresh = match config::load_status() {
-        LoadStatus::Ok(cfg) => cfg,
-        // The template went through a moment ago, so this is a filesystem or a
-        // permissions problem, and the path is the useful part of the message.
-        LoadStatus::Missing(at) => {
-            return Some(format!("{} vanished as it was written", at.display()));
-        }
-        LoadStatus::Invalid(at, msg) => {
-            return Some(format!("{}: {msg}", at.display()));
-        }
-    };
-    app.cfg = fresh.clone();
-    app.saved_cfg = fresh.clone();
-    app.capture = None;
-    app.fill_hotkey(dialog);
-    app.fill_monitors(dialog);
-    app.fill_targets(dialog);
-    // The template's combo is now the one the file names. If another app owns
-    // those keys the template stays on disk - that is what a reset is for - but
-    // the user is told the key is not live yet.
-    if let Err(e) = app.hotkeys.apply(&fresh.hotkey) {
-        return Some(format!("reset, but the hotkey is not live: {e}"));
-    }
-    let shown = combo_text(&fresh.hotkey);
-    log(&format!(
-        "reset the config to the template; {shown} is live"
-    ));
-    // The template names a monitor, so the input list has to be read again.
-    read_targets(app, dialog);
-    None
 }
 
 // ---- start with the OS ---------------------------------------------------
@@ -1309,10 +1244,10 @@ unsafe fn read_desk(app: &mut App, dialog: HWND) {
 /// The selected monitor's current input and declared input list. The status names
 /// the inputs because that read goes through the retried capability read.
 ///
-/// The two refreshes that are about one panel's list rather than about what is
-/// plugged in - another monitor picked in the combo, and the Reset that names a
-/// different panel - call this instead of `read_desk`: the combo's items are
-/// already the answer to "what is here", so there is nothing to list again.
+/// The refresh that is about one panel's list rather than about what is plugged
+/// in - another monitor picked in the combo - calls this instead of `read_desk`:
+/// the combo's items are already the answer to "what is here", so there is
+/// nothing to list again.
 unsafe fn read_targets(app: &mut App, dialog: HWND) {
     mark_targets(dialog, READING_INPUTS);
     // The stored sweep describes the panel the combo named before this choice, so
@@ -1629,10 +1564,10 @@ fn report(dialog: HWND, problem: Option<String>) {
 
 /// Say something the user has to act on, in a dialog titled with the app, because
 /// the window has no room left to say it in: there is no status text anywhere, and
-/// a failed save, a refused hotkey and a failed reset are all the user would
-/// otherwise never learn happened. The same words go to the log, so they are still
-/// there after the box has been dismissed - which is the whole reason a modal
-/// replaces what used to be a line of static.
+/// a failed save or a refused hotkey is otherwise something the user would never
+/// learn happened. The same words go to the log, so they are still there after the
+/// box has been dismissed - which is the whole reason a modal replaces what used
+/// to be a line of static.
 fn error_dialog(dialog: HWND, text: &str) {
     log(text);
     let message = wide(text);

@@ -333,17 +333,6 @@ define_class!(
             self.report(problem);
         }
 
-        #[unsafe(method(reset:))]
-        fn reset_clicked(&self, _sender: &NSButton) {
-            // Asked before `State` is borrowed at all: the alert runs its own
-            // modal loop, and a borrow held across that could be re-entered by the
-            // drain timer firing.
-            if self.ask_reset() {
-                let problem = self.reset();
-                self.report(problem);
-            }
-        }
-
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _sender: &AnyObject) {
             self.show_window();
@@ -900,7 +889,6 @@ impl App {
         buttons.setSpacing(FIELD_SPACING);
         buttons.setAlignment(NSLayoutAttribute::LastBaseline);
         buttons.setTranslatesAutoresizingMaskIntoConstraints(false);
-        buttons.addArrangedSubview(&push_button(mtm, "Reset", sel!(reset:), self));
         // Save is the default button: Return in any field except the capture,
         // which takes the key for itself, means save.
         let save = push_button(mtm, "Save", sel!(save:), self);
@@ -1128,10 +1116,10 @@ impl App {
     }
 
     /// An alert the user has to act on, titled with the app: a save that failed, a
-    /// hotkey another app owns, a reset that could not be written. The window has no
-    /// room to say any of them, and a thing the user clicked that did not happen
-    /// cannot be left to the log file. The same words go to the log, because an
-    /// alert dismissed without reading is exactly the line nobody has to lose.
+    /// hotkey another app owns. The window has no room to say any of them, and a
+    /// thing the user clicked that did not happen cannot be left to the log file.
+    /// The same words go to the log, because an alert dismissed without reading is
+    /// exactly the line nobody has to lose.
     ///
     /// No caller may hold `State` while this runs: `runModal` pumps the run loop,
     /// and the drain timer firing inside it would borrow the state a second time.
@@ -1279,7 +1267,7 @@ impl App {
     /// Fill the monitor popup, selecting the panel the config names.
     fn fill_monitors(&self, state: &mut State) {
         // Entries this method added itself, not the enumeration: a refresh that
-        // reuses the list (Reset) would otherwise append another copy of each.
+        // reuses the list would otherwise append another copy of each.
         state
             .displays
             .retain(|d| d.label != ddc::AUTO_LABEL && !d.label.ends_with(" (not connected)"));
@@ -1459,9 +1447,9 @@ impl App {
 
     /// The selected monitor's current input and declared input list, likewise.
     ///
-    /// The two refreshes that need nothing but a list - another monitor picked in
-    /// the popup, and the Reset that names a different panel - call this rather
-    /// than `read_desk`: the popup already holds every name the sweep found.
+    /// The refresh that needs nothing but a list - another monitor picked in the
+    /// popup - calls this rather than `read_desk`: the popup already holds every
+    /// name the sweep found.
     fn read_targets(&self, state: &mut State) {
         self.mark_targets(READING_INPUTS);
         // The stored sweep describes the panel the popup named before this choice,
@@ -1618,23 +1606,6 @@ impl App {
         }
     }
 
-    /// The Reset confirmation: the same question the Windows dialog asks, in an
-    /// alert because a menu bar app has no sheet to attach one to. `false` for
-    /// Cancel and for any other way out, which is the same answer.
-    fn ask_reset(&self) -> bool {
-        let alert = NSAlert::new(self.mtm());
-        alert.setAlertStyle(NSAlertStyle::Warning);
-        alert.setMessageText(&ns_str(&format!(
-            "Reset {APP_TITLE} to its default settings?"
-        )));
-        alert.setInformativeText(&ns_str("Your current config is replaced."));
-        alert.addButtonWithTitle(&ns_str("Reset"));
-        alert.addButtonWithTitle(&ns_str("Cancel"));
-        // Buttons are reported by the order they were added in, not the order they
-        // appear in, so the first one added is the one to test for.
-        alert.runModal() == NSAlertFirstButtonReturn
-    }
-
     /// The close-button confirmation. `Quit` is the first button because that is
     /// what the red button means here, and `false` for Cancel and any other way out.
     fn ask_quit(&self) -> bool {
@@ -1643,50 +1614,6 @@ impl App {
         alert.addButtonWithTitle(&ns_str("Quit"));
         alert.addButtonWithTitle(&ns_str("Cancel"));
         alert.runModal() == NSAlertFirstButtonReturn
-    }
-
-    /// Rewrite the shipped template and read it back: the way out of a
-    /// hand-corrupted file without leaving the app. As in `save`, the answer is the
-    /// failure to put up an alert for, and silence means it worked.
-    fn reset(&self) -> Option<String> {
-        let mut state = self.ivars().state.borrow_mut();
-        let path = config::config_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(&path, config::template()) {
-            return Some(format!("could not write {}: {e}", path.display()));
-        }
-        let fresh = match config::load_status() {
-            LoadStatus::Ok(cfg) => cfg,
-            // The template went through a moment ago, so this is a filesystem or a
-            // permissions problem, and the path is the useful part of the message.
-            LoadStatus::Missing(at) => {
-                return Some(format!("{} vanished as it was written", at.display()));
-            }
-            LoadStatus::Invalid(at, msg) => {
-                return Some(format!("{}: {msg}", at.display()));
-            }
-        };
-        state.cfg = fresh.clone();
-        state.saved_cfg = fresh.clone();
-        state.capture = None;
-        self.fill_hotkey(&mut state);
-        self.fill_monitors(&mut state);
-        self.fill_targets(&mut state);
-        // The template's combo is now the one the file names. If another app owns
-        // those keys the template stays on disk - that is what a reset is for - but
-        // the user is told the key is not live yet.
-        if let Err(e) = state.hotkeys.apply(&fresh.hotkey) {
-            return Some(format!("reset, but the hotkey is not live: {e}"));
-        }
-        let shown = combo_text(&fresh.hotkey);
-        log(&format!(
-            "reset the config to the template; {shown} is live"
-        ));
-        // The template names a monitor, so the input list has to be read again.
-        self.read_targets(&mut state);
-        None
     }
 
     // ---- capture, driven by `CaptureField` -------------------------------

@@ -880,10 +880,10 @@ fn shortest_unique(name: &str, others: &[String]) -> Option<String> {
 /// [`with_ddc`]'s lock across the pick and both reads, so a desk sweep or a hotkey
 /// press cannot start its own transactions on that panel in between.
 ///
-/// Both settings windows still call this for the two refreshes that need nothing
-/// else: another monitor picked in the combo, and the Reset that names a different
-/// panel. The sweep the app does at startup ([`read_desk`]) answers the same two
-/// reads for the panel the config names, in company with the listing.
+/// Both settings windows still call this for the one refresh that needs nothing
+/// else: another monitor picked in the combo. The sweep the app does at startup
+/// ([`read_desk`]) answers the same two reads for the panel the config names, in
+/// company with the listing.
 pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     with_ddc(move || read_targets_unlocked(monitor))
 }
