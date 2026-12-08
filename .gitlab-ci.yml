@@ -4,7 +4,7 @@
 #                Docker runner. The only job that runs in every pipeline, branch
 #                pushes included: it needs no backend and no window server.
 # build:macos    runs on the Mac Studio (shell executor, tag `macos`, Apple
-#                Silicon). Builds the binary, wraps it in Monswitch.app with the
+#                Silicon). Builds the binary, wraps it in MonSwitch.app with the
 #                icon from icon-macos-1024.png, ad-hoc signs the bundle.
 # build:windows  cross-compiles monswitch.exe on the shared Docker runner with
 #                mingw-w64. No Windows host is involved: the GNU target links
@@ -66,7 +66,7 @@ build:macos:
     # web run, so this is never empty.
     name: "monswitch-$CI_COMMIT_REF_SLUG-macos-arm64"
     paths:
-      - dist/Monswitch.app
+      - dist/MonSwitch.app
       - README.md
     expire_in: 1 year
   script:
@@ -95,7 +95,7 @@ build:macos:
     # macOS takes an app's icon from the bundle, not from the executable, so the
     # artifact has to be a .app. Version comes from the tag, 0.1.0 on a web run.
     - VERSION="${CI_COMMIT_TAG#v}"; VERSION="${VERSION:-0.1.0}"
-    - APP="dist/Monswitch.app"
+    - APP="dist/MonSwitch.app"
     - rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
     - cp target/release/monswitch "$APP/Contents/MacOS/monswitch"
     # iconutil wants an .iconset folder with these exact names, 1x and 2x for
@@ -117,8 +117,8 @@ build:macos:
       <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
       <plist version="1.0">
       <dict>
-        <key>CFBundleName</key><string>monswitch</string>
-        <key>CFBundleDisplayName</key><string>monswitch</string>
+        <key>CFBundleName</key><string>MonSwitch</string>
+        <key>CFBundleDisplayName</key><string>MonSwitch</string>
         <key>CFBundleIdentifier</key><string>io.dotslash.monswitch</string>
         <key>CFBundleExecutable</key><string>monswitch</string>
         <key>CFBundleIconFile</key><string>icon</string>

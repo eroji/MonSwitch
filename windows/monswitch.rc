@@ -1,5 +1,6 @@
-// monswitch's Windows resources: the tray icon, the settings dialog template and
-// the version block Explorer shows.
+// MonSwitch's Windows resources: the tray icon, the settings dialog template and
+// the version block Explorer shows. The binary is still `monswitch.exe` and the
+// config directory is still `monswitch`; only what the user reads changed.
 //
 // The ids below are mirrored as consts in src/ui_win.rs. They have to match in
 // both places: the .rc names the controls and Rust looks them up by id at
@@ -23,8 +24,6 @@
 #define IDC_HOTKEY     1004
 #define IDC_SAVE       1007
 #define IDC_RESET      1008
-#define IDC_CLOSE      1009
-#define IDC_STATUS     1010
 #define IDC_AUTOSTART  1011
 
 IDI_APP ICON "icon.ico"
@@ -38,18 +37,25 @@ IDI_APP ICON "icon.ico"
 1 RT_MANIFEST "monswitch.manifest"
 
 // DLU units: the font below decides what they mean in pixels, so the layout
-// survives a DPI or font change without touching a single coordinate.
-IDD_MAIN DIALOGEX 0, 0, 260, 164
+// survives a DPI or font change without touching a single coordinate. The size is
+// the widest row (label at 7 + 50 + control at 60 + 140) plus the same 7-unit
+// margin on the right, and the height is the last row's bottom edge plus 7: there
+// is no spare space anywhere, because there is no status text left to make room
+// for. Progress lives in the controls and errors in modal dialogs now, so the
+// dialog is only as big as the rows it shows.
+IDD_MAIN DIALOGEX 0, 0, 207, 131
 // The minimise button is kept only as a caption affordance: `WM_SYSCOMMAND` in
-// src/ui_win.rs answers SC_MINIMIZE by hiding the window, so it goes to the tray
-// like every other way out and never leaves a taskbar button behind.
+// src/ui_win.rs answers SC_MINIMIZE by hiding the window and saying so once from
+// the tray icon, so it goes to the tray like every other way out and never leaves
+// a taskbar button behind. The X is different: `WM_CLOSE` asks and then quits.
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
-CAPTION "monswitch"
+CAPTION "MonSwitch"
 FONT 9, "Segoe UI", 400, 0, 0x0
 BEGIN
     LTEXT           "Monitor", -1, 7, 8, 50, 8
     // The list is runtime data (what DDC/CI answers), so it is filled in code;
-    // the height here is the dropped-down height.
+    // the height here is the dropped-down height. While the read is in flight its
+    // only item is "reading…", and "could not read" when it fails.
     COMBOBOX        IDC_MONITOR, 60, 6, 140, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 
     LTEXT           "Current input", -1, 7, 24, 50, 8
@@ -63,30 +69,33 @@ BEGIN
 
     LTEXT           "Hotkey", -1, 7, 58, 50, 8
     EDITTEXT        IDC_HOTKEY, 60, 56, 140, 14, ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP
-    LTEXT           "Click the box, press the combo. Esc cancels.", -1, 60, 72, 190, 8
+
+    // Both notes are full width and left-aligned with the captions above them:
+    // with no status line, these two lines are the only in-window explanation the
+    // user gets, and they are also the reason the capture field needs no hint of
+    // its own when it takes the keyboard.
+    LTEXT           "Click the box, press the combo. Esc cancels.", -1, 7, 73, 193, 8
+    LTEXT           "Switch now is in the tray icon's menu.", -1, 7, 84, 193, 8
 
     // `delay_ms` and `pre_writes` have no controls on purpose: they are
     // hand-edited in the TOML, and Save writes back whatever the file held.
-    LTEXT           "Switch now is in the tray icon's menu.", -1, 7, 88, 120, 16
-    // Save is the default button: Enter in any field except the capture, which
-    // takes the key for itself, means save.
-    DEFPUSHBUTTON   "Save", IDC_SAVE, 133, 87, 38, 15
-    PUSHBUTTON      "Reset", IDC_RESET, 174, 87, 38, 15
-    PUSHBUTTON      "Close", IDC_CLOSE, 215, 87, 38, 15
-
+    //
     // OS state, not config: what the box shows is what HKCU\...\Run holds, and
     // Save is what writes it (see `set_autostart` in src/ui_win.rs). It takes the
-    // class default styles, tab stop included, like the three buttons above it.
-    AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 7, 105, 120, 10
+    // class default styles, tab stop included, like the two buttons below it.
+    AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 7, 95, 120, 10
 
-    // Wide enough for three wrapped lines: config parse errors are whole serde
-    // sentences and the user has to be able to read the key it names.
-    LTEXT           "", IDC_STATUS, 7, 118, 246, 40
+    // Save is the default button: Enter in any field except the capture, which
+    // takes the key for itself, means save. Right-aligned to the same 7-unit
+    // margin the labels use; there is no Close button because the caption's X,
+    // after asking, is the only way out besides the tray menu.
+    DEFPUSHBUTTON   "Save", IDC_SAVE, 120, 109, 38, 15
+    PUSHBUTTON      "Reset", IDC_RESET, 162, 109, 38, 15
 END
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,2,5,0
- PRODUCTVERSION 0,2,5,0
+ FILEVERSION 0,3,0,0
+ PRODUCTVERSION 0,3,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -97,12 +106,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "monswitch"
-            VALUE "FileVersion", "0.2.5.0"
+            VALUE "FileDescription", "MonSwitch"
+            VALUE "FileVersion", "0.3.0.0"
             VALUE "InternalName", "monswitch.exe"
             VALUE "OriginalFilename", "monswitch.exe"
-            VALUE "ProductName", "monswitch"
-            VALUE "ProductVersion", "0.2.5.0"
+            VALUE "ProductName", "MonSwitch"
+            VALUE "ProductVersion", "0.3.0.0"
         END
     END
     BLOCK "VarFileInfo"

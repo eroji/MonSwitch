@@ -155,7 +155,9 @@ fn usage() {
         "monswitch — switch monitor input over DDC/CI with a global hotkey
 
 USAGE:
-  monswitch            run the tray app and listen for the hotkey
+  monswitch            run the tray app and open its window
+  monswitch --tray     run it hidden in the tray; this is what start-at-login uses
+  monswitch run        the same as --tray, spelled the way it always was
   monswitch list       show monitors and their current input value
   monswitch set <n>    switch input now (decimal or 0x hex), e.g. monswitch set 0x0F
   monswitch switch     do what the hotkey does, once
@@ -164,6 +166,33 @@ USAGE:
 config: {}",
         config::config_path().display()
     );
+}
+
+/// The background app: the tray icon and the hotkey, which is a different toolkit
+/// on each platform (the Windows dialog in `ui_win`, the macOS window and menu bar
+/// item in `ui_mac`). The CLI subcommands never start one.
+///
+/// `hidden` decides only whether the window opens when the app does: a
+/// double-clicked icon shows it, a login start does not. A setup the app cannot
+/// run without - no config, an unparsable one, `target_input = 0`, a hotkey another
+/// app owns - opens the window whatever was asked, because that is the fix.
+fn tray_app(hidden: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        ui_win::run(hidden)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ui_mac::run(hidden)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = hidden;
+        // No UI is built for a third platform, and `ddc-hi` has no backend here
+        // either, so this is a polite refusal rather than a compile error waiting
+        // to happen.
+        bail!("no background mode on this platform: use `monswitch set <n>`")
+    }
 }
 
 fn main() {
@@ -177,26 +206,11 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        None | Some("run") => {
-            // The tray app, which is a different toolkit on each platform: the
-            // Windows dialog in `ui_win`, the macOS window and menu bar item in
-            // `ui_mac`. The CLI subcommands below never start a UI.
-            #[cfg(windows)]
-            {
-                ui_win::run()
-            }
-            #[cfg(target_os = "macos")]
-            {
-                ui_mac::run()
-            }
-            #[cfg(not(any(windows, target_os = "macos")))]
-            {
-                // No UI is built for a third platform, and `ddc-hi` has no
-                // backend here either, so this is a polite refusal rather than a
-                // compile error waiting to happen.
-                bail!("no background mode on this platform: use `monswitch set <n>`")
-            }
-        }
+        // No argument is the double-click: the window comes up. `--tray` is what
+        // the app itself writes into the login entry, and `run` has always meant
+        // the same thing, so both start in the tray with nothing on screen.
+        None => tray_app(false),
+        Some("run") | Some("--tray") => tray_app(true),
         Some("list") => cmd_list(),
         Some("set") => args
             .get(1)

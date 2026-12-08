@@ -3,9 +3,15 @@
 //!
 //! One thread owns everything the user can touch: the dialog is modeless
 //! (`CreateDialogParamW`) and the tray icon's clicks are posted to that same
-//! window, so a single `GetMessage` loop serves both. That is also what lets
-//! `WM_CLOSE` mean "hide" - the hotkey and the tray item outlive the window, and
-//! only the tray menu's Quit ends the process.
+//! window, so a single `GetMessage` loop serves both.
+//!
+//! There is no status text. Progress is drawn inside the control that is waiting
+//! (`reading…` as the monitor combo's only item, `could not read` when the read
+//! failed) and anything the user has to act on is a modal dialog, because the
+//! window is otherwise only ever looked at, not read.
+//!
+//! `WM_CLOSE` (the caption's X) asks and then quits; Esc and minimise only hide,
+//! which is what keeps the hotkey and the tray item alive.
 //!
 //! DDC/CI is why there are job threads: a capability-string read costs hundreds
 //! of milliseconds per monitor and a VCP write can block for a second on a panel
@@ -55,19 +61,20 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
-    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFY_ICON_MESSAGE,
-    NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW,
+    DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION, NOTIFYICONDATAW,
+    SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
     CB_SETCURSEL, CBN_SELCHANGE, CreateDialogParamW, CreatePopupMenu, DLGC_WANTALLKEYS,
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetDlgItem,
     GetDlgItemTextW, GetMessageW, GetParent, GetWindowLongPtrW, HMENU, IDCANCEL, IDYES,
-    IsDialogMessageW, IsIconic, LoadIconW, MB_ICONERROR, MB_ICONQUESTION, MB_YESNO, MF_SEPARATOR,
-    MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, SC_MINIMIZE, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, TranslateMessage,
+    IsDialogMessageW, IsIconic, LoadIconW, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, SC_MINIMIZE, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW,
+    SetDlgItemTextW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, TranslateMessage,
     WINDOW_LONG_PTR_INDEX, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
     WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_NCDESTROY,
     WM_NEXTDLGCTL, WM_NULL, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCOMMAND, WM_SYSKEYDOWN,
@@ -86,8 +93,6 @@ const IDC_TARGET: c_int = 1003;
 const IDC_HOTKEY: c_int = 1004;
 const IDC_SAVE: c_int = 1007;
 const IDC_RESET: c_int = 1008;
-const IDC_CLOSE: c_int = 1009;
-const IDC_STATUS: c_int = 1010;
 const IDC_AUTOSTART: c_int = 1011;
 
 /// The login-time autostart location: the key the Run dialog, Task Manager's
@@ -134,16 +139,23 @@ const TRAY_ID: u32 = 1;
 /// Token for the one subclassed control.
 const HOTKEY_SUBCLASS: usize = 1;
 
-/// What the status line says while each background read is in flight. Only the
-/// oldest one still running is named: the window starts both at once and either
-/// can answer first, so the line says "reading the monitor's inputs" from the
-/// moment the monitor list arrives until the panel does.
-const READING_MONITORS: &str = "reading monitors\u{2026}";
-const READING_TARGETS: &str = "reading the monitor\u{2019}s inputs\u{2026}";
+/// What a control says while its read is in flight, and what it says when the read
+/// came back with nothing. There is no status line to write either of them in, so
+/// the control that owes the user an answer is the one that carries the news, and a
+/// failed read says so in the field it could not fill rather than in a dialog the
+/// user would have to dismiss before seeing anything.
+const READING: &str = "reading\u{2026}";
+const COULD_NOT_READ: &str = "could not read";
 
-/// Window title, caption and tray tooltip. The second instance finds the running
-/// one by this text, so it is a contract with `FindWindowW` as much as a label.
-const APP_TITLE: &str = "monswitch";
+/// The tray balloon's text, shown once, the first time the window is minimised.
+/// The window vanishing with no explanation is what makes a user think the app has
+/// stopped, and this is the only channel a hidden tray app has left.
+const BALLOON_TEXT: &str = "Still running in the tray";
+
+/// Window title, caption and tray tooltip, and the title of every dialog this file
+/// puts up. The second instance finds the running one by this text, so it is a
+/// contract with `FindWindowW` as much as a label.
+const APP_TITLE: &str = "MonSwitch";
 
 /// Single-instance lock name. `Local\` is per-session on purpose: two users on
 /// one machine each own a keyboard, so each gets to own a monswitch.
@@ -162,26 +174,6 @@ enum JobResult {
     Applied(Result<String, String>),
 }
 
-/// A background read the dialog can have in flight, and the line the status
-/// shows while it is the oldest one outstanding.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Read {
-    /// `ddc::list_displays`: the monitor combo's items.
-    Monitors,
-    /// `ddc::read_targets`: the current input and the list the panel declares.
-    Targets,
-}
-
-impl Read {
-    /// What the status line says while this read is being waited for.
-    fn text(self) -> &'static str {
-        match self {
-            Read::Monitors => READING_MONITORS,
-            Read::Targets => READING_TARGETS,
-        }
-    }
-}
-
 /// Everything the dialog owns: one of these, boxed, reached through the pointer
 /// stored in `DWLP_USER` between `WM_INITDIALOG` and `WM_NCDESTROY`. There is no
 /// global, so a second dialog cannot exist by accident and no callback can be
@@ -194,21 +186,10 @@ struct App {
     cfg: Config,
     /// What is on disk and registered: the state a failed save rolls back to.
     saved_cfg: Config,
-    /// Last status line, so a control refresh can put it back.
-    status: String,
-    /// The reads whose results have not arrived yet, oldest first. The dialog
-    /// opens two at once and either can answer first, so "is anything still
-    /// being read?" has to be answered from this list and not from what the
-    /// status line says: the first answer must not blank the line the second
-    /// read is still entitled to, and re-showing the dialog can put a second
-    /// pair in flight before the first has been collected.
-    reads: Vec<Read>,
-    /// The status line is one of the reading texts, which is the only case in
-    /// which a read may overwrite or clear it. Every other line - the config
-    /// error that opened the window, a save that failed, a switch that worked -
-    /// is a message the user has not read yet, and `say` takes the line back
-    /// from the reads when it puts one up.
-    reading: bool,
+    /// Has the tray balloon been shown yet? Only the first minimise explains
+    /// itself: by the second one the user knows where the window goes, and a
+    /// notification on every hide is how an app gets its notifications turned off.
+    ballooned: bool,
     /// The monitor combo's items, index for index.
     displays: Vec<ddc::DisplayEntry>,
     /// The last read of the monitor the combo names.
@@ -222,64 +203,6 @@ struct App {
 }
 
 impl App {
-    /// Put `text` in the status line and keep it as the dialog's state.
-    unsafe fn say(&mut self, dialog: HWND, text: impl Into<String>) {
-        self.status = text.into();
-        // Nothing a read is waiting for can explain this line away: from now on
-        // only the user can change it. `show_reading` claims it back for a read
-        // that is still in flight, after its own call to this.
-        self.reading = false;
-        let shown = wide(&self.status);
-        SetDlgItemTextW(dialog, IDC_STATUS, shown.as_ptr());
-    }
-
-    /// A save or reset that failed: the same words in the status static and in
-    /// the log. A status line the user clicks past leaves nothing behind, and a
-    /// refused write is precisely the message someone has to diagnose afterwards
-    /// from the file alone.
-    unsafe fn fail(&mut self, dialog: HWND, text: impl Into<String>) {
-        let text = text.into();
-        log(&text);
-        self.say(dialog, text);
-    }
-
-    /// A read is on its way: take the line for it, unless the line is holding a
-    /// message the user has not read yet. The oldest read in flight is the one
-    /// named, so the second read starting leaves the first one's line standing.
-    unsafe fn read_started(&mut self, dialog: HWND, read: Read) {
-        self.reads.push(read);
-        self.show_reading(dialog);
-    }
-
-    /// A read has answered, with the list or with a failure: either way the
-    /// window is not waiting for it any more, and the line moves to the read
-    /// still in flight or back to empty when none is.
-    unsafe fn read_done(&mut self, dialog: HWND, read: Read) {
-        // Remove one, not all: re-showing the dialog can put a second list read
-        // in flight while the first is still running, and each answer pays for
-        // exactly one of them.
-        if let Some(at) = self.reads.iter().position(|running| *running == read) {
-            self.reads.remove(at);
-        }
-        self.show_reading(dialog);
-    }
-
-    /// Draw the status line the reads are owed: the oldest one still in flight,
-    /// or nothing at once the last has answered. Only a line that is empty or
-    /// already a read's is drawn over - a config error, a failed save or a
-    /// finished switch is a message the user has not read, and `say` has already
-    /// taken the line out of the reads' hands by setting `reading` to false.
-    unsafe fn show_reading(&mut self, dialog: HWND) {
-        let text = match self.reads.first() {
-            Some(read) => read.text(),
-            None => "",
-        };
-        if self.reading || self.status.is_empty() {
-            self.say(dialog, text);
-            self.reading = !text.is_empty();
-        }
-    }
-
     /// `WM_INITDIALOG`: take the capture field's keys, show what the config says,
     /// then read the monitors. Both reads are jobs, so the dialog paints before
     /// the first one answers.
@@ -316,8 +239,8 @@ impl App {
         // it did not read anything. The monitor combo is left empty on purpose for the
         // same reason - its entries are what the read is for.
         self.fill_targets(dialog);
-        read_monitors(dialog, self);
-        read_targets(dialog, self);
+        read_monitors(self, dialog);
+        read_targets(self, dialog);
     }
 
     /// Fill the monitor combo, selecting the panel the config names.
@@ -457,9 +380,14 @@ impl App {
     }
 }
 
-/// The dialog, the tray icon and the pump. Returns when the user quits from the
-/// tray menu, or straight away if another monswitch is already running.
-pub fn run() -> Result<()> {
+/// The dialog, the tray icon and the pump. Returns when the user quits - the
+/// caption's X after asking, or the tray menu without asking - or straight away if
+/// another MonSwitch is already running.
+///
+/// `start_hidden` is what the login entry passes (`--tray`): a thing that starts
+/// itself at every login has no business covering the screen. A double-clicked
+/// binary opens the window, because that is what clicking an icon means.
+pub fn run(start_hidden: bool) -> Result<()> {
     unsafe {
         // Before anything visible: a second copy would register the same hotkey,
         // fail, and leave a phantom process beside the one that works.
@@ -479,7 +407,7 @@ pub fn run() -> Result<()> {
         }
 
         // No manager means no hotkey ever, which is no app at all: this is the
-        // one startup failure that cannot be reported in a status line, because
+        // one startup failure that cannot be reported in the window, because
         // there would be nothing left to show it in.
         let mut hotkeys = match hotkey::HotkeyController::new() {
             Ok(controller) => controller,
@@ -487,8 +415,11 @@ pub fn run() -> Result<()> {
                 return startup_error(&format!("could not take over the hotkey keys: {e:#}"));
             }
         };
-        let (cfg, mut status, mut show) = match config::load_status() {
-            LoadStatus::Ok(cfg) => (cfg, String::new(), false),
+        // Why the hotkey does not work yet, in the words a dialog says out loud.
+        // Empty means the app came up healthy and the window has nothing to
+        // apologise for.
+        let (cfg, mut problem) = match config::load_status() {
+            LoadStatus::Ok(cfg) => (cfg, String::new()),
             // Neither of these has a usable combo, so the hotkey is left
             // unregistered rather than failing startup: the window is the fix.
             LoadStatus::Missing(path) => (
@@ -497,45 +428,38 @@ pub fn run() -> Result<()> {
                     "no config at {} yet - pick an input and press Save",
                     path.display()
                 ),
-                true,
             ),
             // The serde message already names the key that broke.
-            LoadStatus::Invalid(path, msg) => (
-                Config::default(),
-                format!("{}: {msg}", path.display()),
-                true,
-            ),
+            LoadStatus::Invalid(path, msg) => {
+                (Config::default(), format!("{}: {msg}", path.display()))
+            }
         };
         // The template ships `target_input = 0x00`, which the CLI refuses to
         // switch with. Grabbing a global hotkey for a config that cannot do
         // anything is worse than showing the window and saying why.
-        if status.is_empty() && cfg.target_input == 0 {
-            status = "target_input is 0: pick the input the other machine uses".to_string();
-            show = true;
+        if problem.is_empty() && cfg.target_input == 0 {
+            problem = "target_input is 0: pick the input the other machine uses".to_string();
         }
         // Registering is for a config that parsed and has a target; anything else
         // has nothing for the key to do.
-        if status.is_empty()
+        if problem.is_empty()
             && let Err(e) = hotkeys.apply(&cfg.hotkey)
         {
-            status = e.to_string();
-            show = true;
+            problem = e.to_string();
         }
         // Unconditional, and after the registration so the line says what the app
-        // actually came up as: an empty status is a healthy start, anything else is
-        // the reason the key does nothing, and `apply` has already logged the combo
-        // it took or the one it refused. Without this a start that went wrong in a
-        // way the window never showed leaves no trace at all.
-        log(&format!("starting: {status}"));
+        // actually came up as: an empty problem is a healthy start, anything else
+        // is the reason the key does nothing, and `apply` has already logged the
+        // combo it took or the one it refused. Without this a start that went wrong
+        // in a way the window never showed leaves no trace at all.
+        log(&format!("starting: {problem}"));
         let saved_cfg = cfg.clone();
 
         let app = Box::into_raw(Box::new(App {
             hotkeys,
             cfg,
             saved_cfg,
-            status,
-            reads: Vec::new(),
-            reading: false,
+            ballooned: false,
             displays: Vec::new(),
             targets: ddc::Targets::default(),
             capture: None,
@@ -566,9 +490,15 @@ pub fn run() -> Result<()> {
             return startup_error("could not add the tray icon");
         }
 
-        // Hidden unless the config needs the user or the hotkey would not take.
-        if show {
+        // The window opens unless a login start asked for the tray, and it also
+        // opens on a setup that needs the user whatever started it. The reason
+        // goes in a dialog rather than a line of text: with no status control
+        // left, a sentence the window cannot show is a sentence nobody reads.
+        if !start_hidden || !problem.is_empty() {
             show_settings(dialog);
+            if !problem.is_empty() {
+                error_dialog(dialog, &problem);
+            }
         }
         pump_messages(dialog);
         Ok(())
@@ -650,9 +580,12 @@ unsafe extern "system" fn dialog_proc(
         WM_COMMAND => command(dialog, wparam),
         WM_TRAY => tray_click(dialog, lparam),
         WM_JOBS => {
-            if let Some(app) = app_mut(dialog) {
-                job_done(dialog, app);
-            }
+            // The dialog for a switch that failed is put up after `App` is out of
+            // the picture, as everywhere else in this file.
+            report(
+                dialog,
+                app_mut(dialog).and_then(|app| job_done(app, dialog)),
+            );
             TRUE as LRESULT
         }
         WM_SHOW_SETTINGS => {
@@ -664,15 +597,16 @@ unsafe extern "system" fn dialog_proc(
             // `WM_INITDIALOG`, and an unticked-but-unsaved box then survives a
             // hide/show like an unsaved edit does.
             if let Some(app) = app_mut(dialog) {
-                read_monitors(dialog, app);
-                read_targets(dialog, app);
+                read_monitors(app, dialog);
+                read_targets(app, dialog);
             }
             TRUE as LRESULT
         }
         WM_SWITCH_NOW => {
-            if let Some(app) = app_mut(dialog) {
-                switch_now(dialog, app);
-            }
+            report(
+                dialog,
+                app_mut(dialog).and_then(|app| switch_now(app, dialog)),
+            );
             TRUE as LRESULT
         }
         // The window just moved to a monitor with a different scale. Windows hands
@@ -701,19 +635,39 @@ unsafe extern "system" fn dialog_proc(
         // Minimise goes to the tray, not to the taskbar. The style has
         // `WS_MINIMIZEBOX`, so the caption draws the button, but this window is a
         // drawer on a tray icon: a taskbar button for a window that is meant to be
-        // closed most of the time is the clutter the user asked us not to have.
-        // Only `SC_MINIMIZE` is taken - the mask drops the low four bits, which
-        // carry the click's coordinates for some system commands - and everything
-        // else, `SC_CLOSE` included, still goes to the dialog manager's default
-        // handling.
+        // closed most of the time is the clutter the user asked us not to have. The
+        // first one of these explains itself from the tray, because a window that
+        // vanishes on a click looks exactly like an app that stopped. Only
+        // `SC_MINIMIZE` is taken - the mask drops the low four bits, which carry the
+        // click's coordinates for some system commands - and everything else,
+        // `SC_CLOSE` included, still goes to the dialog manager's default handling.
         WM_SYSCOMMAND if (wparam as u32) & 0xFFF0 == SC_MINIMIZE => {
-            hide(dialog);
+            // The borrow ends before anything is shown: `hide` may bring a hotkey
+            // error back, and a dialog shown while `App` is borrowed can re-enter
+            // this same window with the borrow still live.
+            report(
+                dialog,
+                app_mut(dialog).and_then(|app| hide(app, dialog, true)),
+            );
             TRUE as LRESULT
         }
-        // Hiding, not closing: the hotkey has to keep working, which is the whole
-        // reason this app has a tray icon.
+        // The X quits, after asking: the tray icon is the only way back, and an app
+        // that hides on a click of the X while its owner is looking for the Close
+        // button is the thing the user complained about. `DestroyWindow` is what
+        // removes the icon, frees the state and ends the pump, in that order, and
+        // nothing else owns `WM_CLOSE`: Esc and minimise still only hide.
         WM_CLOSE => {
-            hide(dialog);
+            let text = wide(&format!("Quit {APP_TITLE}?"));
+            let title = wide(APP_TITLE);
+            if MessageBoxW(
+                dialog,
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_YESNO | MB_ICONQUESTION,
+            ) == IDYES
+            {
+                DestroyWindow(dialog);
+            }
             TRUE as LRESULT
         }
         WM_DESTROY => {
@@ -744,12 +698,16 @@ unsafe fn command(dialog: HWND, wparam: WPARAM) -> LRESULT {
     let id = (wparam & 0xFFFF) as c_int;
     let code = (wparam >> 16) as u32;
 
-    if id == IDC_RESET {
-        // The prompt runs its own message loop, so it happens before `App` is
-        // borrowed at all: a Quit handled inside that loop frees the state, and
-        // `app_mut` afterwards is what notices.
-        let text =
-            wide("Reset monswitch to its default settings? Your current config is replaced.");
+    // Each arm hands back the one sentence the user has to read, and it is put up
+    // as a dialog after the borrow below is gone: `MessageBoxW` runs its own message
+    // loop, so a `WM_JOBS` or a second click handled inside that loop would find
+    // `App` borrowed twice if the box were shown from the arm itself.
+    let problem = if id == IDC_RESET {
+        // The prompt runs before `App` is borrowed at all: a Quit handled inside
+        // that loop frees the state, and `app_mut` afterwards is what notices.
+        let text = wide(&format!(
+            "Reset {APP_TITLE} to its default settings? Your current config is replaced."
+        ));
         let title = wide(APP_TITLE);
         if MessageBoxW(
             dialog,
@@ -757,41 +715,40 @@ unsafe fn command(dialog: HWND, wparam: WPARAM) -> LRESULT {
             title.as_ptr(),
             MB_YESNO | MB_ICONQUESTION,
         ) == IDYES
-            && let Some(app) = app_mut(dialog)
         {
-            reset(dialog, app);
+            app_mut(dialog).and_then(|app| reset(app, dialog))
+        } else {
+            None
         }
-        return TRUE as LRESULT;
-    }
-
-    let Some(app) = app_mut(dialog) else {
-        return FALSE as LRESULT;
-    };
-    // The borrow above is safe across everything below: no call in these arms
-    // pumps messages, so nothing can re-enter this window while it is held.
-    match (id, code) {
-        (IDC_SAVE, _) => {
-            save(dialog, app);
-            TRUE as LRESULT
-        }
-        // Close and Esc mean the same thing here, and Esc must not trigger Save.
-        (IDC_CLOSE, _) | (IDCANCEL, _) => {
-            hide(dialog);
-            TRUE as LRESULT
-        }
-        // Another monitor is another input list, so it gets read again.
-        (IDC_MONITOR, CBN_SELCHANGE) => {
-            let idx = SendDlgItemMessageW(dialog, IDC_MONITOR, CB_GETCURSEL, 0, 0);
-            if let Some(entry) = (idx >= 0).then(|| app.displays.get(idx as usize)).flatten() {
-                // `None` is a real choice: the panels here cannot be told apart
-                // by name, so the config saves nothing and `find_monitor` probes.
-                app.cfg.monitor = entry.pattern.clone();
+    } else {
+        // Nothing below pumps messages while `app` is alive: the dialogs this match
+        // hands back are shown after it, by the caller.
+        match (id, code) {
+            (IDC_SAVE, _) => app_mut(dialog).and_then(|app| save(app, dialog)),
+            // Esc puts the window away. The X is `WM_CLOSE` and quits; a key that
+            // ended the process from inside a text field would be a trap.
+            (IDCANCEL, _) => app_mut(dialog).and_then(|app| hide(app, dialog, false)),
+            // Another monitor is another input list, so it gets read again.
+            (IDC_MONITOR, CBN_SELCHANGE) => {
+                if let Some(app) = app_mut(dialog) {
+                    let idx = SendDlgItemMessageW(dialog, IDC_MONITOR, CB_GETCURSEL, 0, 0);
+                    if let Some(entry) =
+                        (idx >= 0).then(|| app.displays.get(idx as usize)).flatten()
+                    {
+                        // `None` is a real choice: the panels here cannot be told
+                        // apart by name, so the config saves nothing and
+                        // `find_monitor` probes.
+                        app.cfg.monitor = entry.pattern.clone();
+                    }
+                    read_targets(app, dialog);
+                }
+                None
             }
-            read_targets(dialog, app);
-            TRUE as LRESULT
+            _ => return FALSE as LRESULT,
         }
-        _ => FALSE as LRESULT,
-    }
+    };
+    report(dialog, problem);
+    TRUE as LRESULT
 }
 
 /// Write the controls to the config file, then put the captured combo on the
@@ -799,7 +756,11 @@ unsafe fn command(dialog: HWND, wparam: WPARAM) -> LRESULT {
 /// disagree: the worker that handles a press re-reads the file, so a config saved
 /// with a hotkey that was refused would switch to a target the user never agreed
 /// to.
-unsafe fn save(dialog: HWND, app: &mut App) {
+///
+/// Returns the sentence the user has to be told, in a dialog, by the caller. A
+/// save that worked says nothing in the window: the hotkey field has changed, the
+/// number is where they left it, and the log has the rest.
+unsafe fn save(app: &mut App, dialog: HWND) -> Option<String> {
     let hotkey = match &app.capture {
         Some(combo) => combo.spec(),
         None => app.cfg.hotkey.clone(),
@@ -815,13 +776,11 @@ unsafe fn save(dialog: HWND, app: &mut App) {
     {
         // 0 is the template's "not set yet"; the CLI refuses to switch with it.
         Some(0) => {
-            app.fail(dialog, "0 means unset: pick the input to switch to");
-            return;
+            return Some("0 means unset: pick the input to switch to".to_string());
         }
         Some(value) => value,
         None => {
-            app.fail(dialog, format!("target input: {}", vesa::TYPED_HINT));
-            return;
+            return Some(format!("target input: {}", vesa::TYPED_HINT));
         }
     };
 
@@ -837,8 +796,7 @@ unsafe fn save(dialog: HWND, app: &mut App) {
     };
     let path = config::config_path();
     if let Err(e) = config::save(&next) {
-        app.fail(dialog, format!("could not write {}: {e}", path.display()));
-        return;
+        return Some(format!("could not write {}: {e}", path.display()));
     }
 
     match app.hotkeys.apply(&next.hotkey) {
@@ -855,13 +813,10 @@ unsafe fn save(dialog: HWND, app: &mut App) {
             // system call, so unlike a DDC read it needs no job thread.
             log(&format!("saved: {shown} -> {}", vesa::describe(target)));
             match set_autostart(autostart_checked(dialog)) {
-                Ok(()) => app.say(
-                    dialog,
-                    format!("{shown} switches to {}", vesa::describe(target)),
-                ),
+                Ok(()) => None,
                 Err(e) => {
                     log(&format!("autostart failed: {e:#}"));
-                    app.say(dialog, format!("saved, but autostart did not: {e:#}"));
+                    Some(format!("saved, but autostart did not: {e:#}"))
                 }
             }
         }
@@ -874,45 +829,37 @@ unsafe fn save(dialog: HWND, app: &mut App) {
             if let Err(rollback) = config::save(&app.saved_cfg) {
                 // Now they genuinely do disagree, and the user has to be told
                 // which one to fix by hand.
-                app.fail(
-                    dialog,
-                    format!(
-                        "{e}; and {} could not be put back: {rollback}",
-                        path.display()
-                    ),
-                );
+                Some(format!(
+                    "{e}; and {} could not be put back: {rollback}",
+                    path.display()
+                ))
             } else {
-                app.fail(dialog, format!("not saved: {e}"));
+                Some(format!("not saved: {e}"))
             }
         }
     }
 }
 
 /// Rewrite the shipped template and read it back: the way out of a
-/// hand-corrupted file without leaving the app.
-unsafe fn reset(dialog: HWND, app: &mut App) {
+/// hand-corrupted file without leaving the app. As in `save`, the answer is the
+/// failure to show modally, and silence means it worked.
+unsafe fn reset(app: &mut App, dialog: HWND) -> Option<String> {
     let path = config::config_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Err(e) = std::fs::write(&path, config::template()) {
-        app.fail(dialog, format!("could not write {}: {e}", path.display()));
-        return;
+        return Some(format!("could not write {}: {e}", path.display()));
     }
     let fresh = match config::load_status() {
         LoadStatus::Ok(cfg) => cfg,
         // The template went through a moment ago, so this is a filesystem or a
         // permissions problem, and the path is the useful part of the message.
         LoadStatus::Missing(at) => {
-            app.fail(
-                dialog,
-                format!("{} vanished as it was written", at.display()),
-            );
-            return;
+            return Some(format!("{} vanished as it was written", at.display()));
         }
         LoadStatus::Invalid(at, msg) => {
-            app.fail(dialog, format!("{}: {msg}", at.display()));
-            return;
+            return Some(format!("{}: {msg}", at.display()));
         }
     };
     app.cfg = fresh.clone();
@@ -923,16 +870,17 @@ unsafe fn reset(dialog: HWND, app: &mut App) {
     app.fill_targets(dialog);
     // The template's combo is now the one the file names. If another app owns
     // those keys the template stays on disk - that is what a reset is for - but
-    // the status line says the key is not live yet.
+    // the user is told the key is not live yet.
     if let Err(e) = app.hotkeys.apply(&fresh.hotkey) {
-        app.fail(dialog, format!("reset, but the hotkey is not live: {e}"));
-        return;
+        return Some(format!("reset, but the hotkey is not live: {e}"));
     }
     let shown = combo_text(&fresh.hotkey);
-    app.say(dialog, format!("reset to defaults; {shown} is live"));
-    log("reset the config to the template");
+    log(&format!(
+        "reset the config to the template; {shown} is live"
+    ));
     // The template names a monitor, so the input list has to be read again.
-    read_targets(dialog, app);
+    read_targets(app, dialog);
+    None
 }
 
 // ---- start with the OS ---------------------------------------------------
@@ -1042,7 +990,7 @@ fn set_autostart(enable: bool) -> Result<()> {
     let status = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
     unsafe { RegCloseKey(key) };
     // The same answer as above, one level down: "nothing to remove" is the state
-    // the box asks for, not a failure to put in the status line.
+    // the box asks for, not a failure to interrupt the user about.
     if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
         return Err(anyhow!(
             "could not remove HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
@@ -1052,12 +1000,15 @@ fn set_autostart(enable: bool) -> Result<()> {
     Ok(())
 }
 
-/// The command the Run key holds for monswitch: the path in double quotes. That
-/// key is parsed as a command line, so an unquoted `C:\Users\Kim My\monswitch.exe`
-/// starts a program called `C:\Users\Kim` with an argument, and nothing appears to
-/// happen at login. Every launcher quotes it for that reason.
+/// The command the Run key holds for monswitch: the path in double quotes, then
+/// `--tray`. That key is parsed as a command line, so an unquoted
+/// `C:\Users\Kim My\monswitch.exe` starts a program called `C:\Users\Kim` with an
+/// argument, and nothing appears to happen at login; every launcher quotes it for
+/// that reason. `--tray` is there because a thing that starts itself at every login
+/// has no business covering the screen: the same binary double-clicked opens the
+/// window, which is what clicking an icon means.
 fn run_command_for(path: &str) -> String {
-    format!("\"{path}\"")
+    format!("\"{path}\" --tray")
 }
 
 /// This executable's own path, which is what the Run entry has to point at: no
@@ -1141,8 +1092,9 @@ fn run_command() -> Result<Option<String>> {
 }
 
 /// A `WIN32_ERROR` in a form the user can quote. The registry calls return these
-/// directly, and the status line is three lines tall, so the number beats a
-/// `FormatMessageW` call and a second sentence.
+/// directly, and a dialog is a poor place for a sentence the user cannot do
+/// anything with, so the number beats a `FormatMessageW` call and whatever second
+/// line it would bring with it.
 fn win32(status: WIN32_ERROR) -> String {
     format!("Windows error {status}")
 }
@@ -1150,56 +1102,57 @@ fn win32(status: WIN32_ERROR) -> String {
 /// Take everything the workers left behind and push it into the controls. The
 /// whole queue goes at once, so two reads finishing together both reach the
 /// screen instead of the second message finding nothing to do.
-unsafe fn job_done(dialog: HWND, app: &mut App) {
+///
+/// Returns the switch failure, if one of the jobs was a switch that did not land:
+/// that is an answer to something the user asked for, and the window may not be
+/// open to hear it in, so it has to be a dialog. A read that failed is not: the
+/// control it could not fill says so, and the reason goes to the log.
+unsafe fn job_done(app: &mut App, dialog: HWND) -> Option<String> {
     let taken = mem::take(
         &mut *app
             .jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     );
+    let mut problem = None;
     for job in taken {
         match job {
             JobResult::DisplayList(Ok(displays)) => {
-                app.read_done(dialog, Read::Monitors);
                 app.displays = displays;
                 app.fill_monitors(dialog);
             }
             JobResult::Targets(Ok(targets)) => {
-                app.read_done(dialog, Read::Targets);
                 app.targets = targets;
                 app.fill_targets(dialog);
             }
             JobResult::Applied(Ok(panel)) => {
+                // The panel, in the log: two identical panels otherwise log exactly
+                // the same sentence, and this is the line that says which screen
+                // actually moved when the hotkey goes to the wrong one.
                 let value = app.saved_cfg.target_input;
-                app.say(dialog, format!("switched to {}", vesa::describe(value)));
-                // The panel, in the log: a status line the user has read is no use
-                // an hour later, and two identical panels otherwise log exactly the
-                // same sentence.
                 log(&format!(
                     "switched input to {target} on {panel}",
                     target = vesa::describe(value),
                 ));
             }
-            // The read is over either way, and the failure is the more important
-            // thing to say: it goes up even if it has just overwritten the other
-            // read's line, which the other read will not take back (`say` has
-            // taken the line out of the reads' hands).
             JobResult::DisplayList(Err(e)) => {
-                app.read_done(dialog, Read::Monitors);
-                app.say(dialog, e)
+                log(&format!("could not read the monitors: {e}"));
+                mark_monitors(dialog, COULD_NOT_READ);
             }
             JobResult::Targets(Err(e)) => {
-                app.read_done(dialog, Read::Targets);
-                app.say(dialog, e)
+                log(&format!("could not read the monitor: {e}"));
+                mark_targets(dialog, COULD_NOT_READ);
             }
-            JobResult::Applied(Err(e)) => app.say(dialog, format!("switch failed: {e}")),
+            JobResult::Applied(Err(e)) => problem = Some(format!("switch failed: {e}")),
         }
     }
+    problem
 }
 
 /// The tray callback. The low word of `lParam` is the mouse message: with the
-/// default (version 0) notification format the shell puts the click there and the
-/// icon id in the high word.
+/// version this app asks for (`NOTIFYICON_VERSION`, the one a balloon needs) the
+/// shell puts the click there and the icon id in the high word. Only
+/// `NOTIFYICON_VERSION_4` moves the click elsewhere, and that version is not used.
 unsafe fn tray_click(dialog: HWND, lparam: LPARAM) -> LRESULT {
     match (lparam as u32) & 0xFFFF {
         // Windows 11 sends `WM_CONTEXTMENU` for a right click where older shells
@@ -1240,9 +1193,9 @@ unsafe fn tray_click(dialog: HWND, lparam: LPARAM) -> LRESULT {
     }
 }
 
-/// Add (`NIM_ADD`) or remove (`NIM_DELETE`) the tray icon. Both build the
-/// descriptor from scratch: it is a few fields and a tooltip, and caching it
-/// would only be another way for the two calls to drift apart.
+/// Add (`NIM_ADD`), change (`NIM_MODIFY`) or remove (`NIM_DELETE`) the tray icon.
+/// Each builds the descriptor from scratch: it is a few fields and a tooltip, and
+/// caching it would only be another way for the calls to drift apart.
 unsafe fn tray_icon(dialog: HWND, op: NOTIFY_ICON_MESSAGE) -> bool {
     // The exe's own icon resource, so the tray matches what Explorer shows for
     // the file and there is no second image to keep in step with the first.
@@ -1254,17 +1207,66 @@ unsafe fn tray_icon(dialog: HWND, op: NOTIFY_ICON_MESSAGE) -> bool {
         cbSize: mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: dialog,
         uID: TRAY_ID,
-        // Message, image and tooltip: no balloon, no versioned notification
-        // format, which is what keeps the click in `lParam`'s low word.
+        // Message, image and tooltip. `NIF_INFO` is deliberately absent here: it
+        // belongs to the balloon call, and setting it on the add would put one up
+        // at every login.
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_TRAY,
         hIcon: hicon,
         ..Default::default()
     };
-    for (slot, unit) in icon.szTip.iter_mut().zip(wide(APP_TITLE)) {
-        *slot = unit;
+    // Version 3 (`NOTIFYICON_VERSION`), not 4: version 4 moves the click out of
+    // `lParam`'s low word, which is where `tray_click` reads it, and suppresses the
+    // standard tooltip the icon carries. Version 3 is the minimum the shell accepts
+    // a balloon notification on, which is what the minimise button needs.
+    icon.Anonymous.uVersion = NOTIFYICON_VERSION;
+    copy_wide(&mut icon.szTip, APP_TITLE);
+    if Shell_NotifyIconW(op, &icon) != TRUE {
+        return false;
     }
-    Shell_NotifyIconW(op, &icon) == TRUE
+    // Documented: `NIM_SETVERSION` has to be sent once every time an icon is added,
+    // and the `uVersion` in the `NIM_ADD` above is not enough on its own. A balloon
+    // for an icon the shell still treats as version 0 is dropped without a word.
+    if op == NIM_ADD {
+        Shell_NotifyIconW(NIM_SETVERSION, &icon);
+    }
+    true
+}
+
+/// The balloon the first minimise shows: the window has just vanished and the tray
+/// is the only place it can still be found, so the tray says so. Shown once per
+/// run - see `App::ballooned`.
+unsafe fn tray_balloon(dialog: HWND) {
+    let mut icon = NOTIFYICONDATAW {
+        cbSize: mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: dialog,
+        uID: TRAY_ID,
+        // Only the notification's own fields: a modify that names no other flag
+        // leaves the icon, its tooltip and its callback message as they are.
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    copy_wide(&mut icon.szInfoTitle, APP_TITLE);
+    copy_wide(&mut icon.szInfo, BALLOON_TEXT);
+    if Shell_NotifyIconW(NIM_MODIFY, &icon) != TRUE {
+        // Nothing to do about it, and nothing the user should be interrupted with:
+        // the app is running, which is the fact the balloon was going to say.
+        log("could not show the tray balloon");
+    }
+}
+
+/// Fill one of the tray descriptor's fixed UTF-16 fields, always leaving a
+/// terminator: a field the shell reads as unterminated is a tooltip that runs into
+/// whatever follows it in memory. The text is cut rather than the buffer grown,
+/// because the length is the shell's own limit.
+fn copy_wide<const N: usize>(field: &mut [u16; N], text: &str) {
+    let mut len = 0usize;
+    for unit in text.encode_utf16().take(N - 1) {
+        field[len] = unit;
+        len += 1;
+    }
+    field[len] = 0;
 }
 
 /// The right-click menu, returning the command the user chose.
@@ -1314,58 +1316,91 @@ unsafe fn show_settings(dialog: HWND) {
     SetForegroundWindow(dialog);
 }
 
-/// Put the window away. The hotkey is re-registered on the way out rather than
-/// left to whatever `SW_HIDE` does to the focus: if the capture field still had
-/// it, the combo is unregistered, and a tray app whose hotkey died because
-/// somebody clicked the X is the exact failure this design is not allowed to
-/// have. `resume` is a no-op when the combo is already live.
-unsafe fn hide(dialog: HWND) {
-    if let Some(app) = app_mut(dialog)
-        && let Err(e) = app.hotkeys.resume()
-    {
-        app.say(dialog, e.to_string());
-    }
+/// Put the window away: the caption's minimise button, or Esc. The hotkey is
+/// re-registered on the way out rather than left to whatever `SW_HIDE` does to the
+/// focus: if the capture field still had it, the combo is unregistered, and a tray
+/// app whose hotkey died because somebody pressed a key is the exact failure this
+/// design is not allowed to have. `resume` is a no-op when the combo is already
+/// live.
+///
+/// `explain` is the minimise case: the window has just gone with no other trace of
+/// the app left on screen, so the first one of those says so from the tray. The
+/// error this brings back is the caller's to show, once `App` is not borrowed.
+unsafe fn hide(app: &mut App, dialog: HWND, explain: bool) -> Option<String> {
+    let problem = app.hotkeys.resume().err().map(|e| e.to_string());
     ShowWindow(dialog, SW_HIDE);
+    if explain && !app.ballooned {
+        app.ballooned = true;
+        tray_balloon(dialog);
+    }
+    problem
 }
 
 /// "Switch now": the menu's job is to start it, the worker's to write the
 /// monitor. `delay_ms` is deliberately not waited here - that grace period exists
 /// for the hotkey, whose keys are still down when it fires.
-unsafe fn switch_now(dialog: HWND, app: &mut App) {
+unsafe fn switch_now(app: &mut App, dialog: HWND) -> Option<String> {
     let cfg = app.saved_cfg.clone();
     // The same refusal Save and the CLI apply: 0 is the template's "unset", and on
     // some panels writing 0 to Input Select means no source at all.
     if cfg.target_input == 0 {
-        app.say(
-            dialog,
-            "target_input is 0: pick the input the other machine uses",
-        );
-        return;
+        return Some("target_input is 0: pick the input the other machine uses".to_string());
     }
-    app.say(
-        dialog,
-        format!("switching to {}", vesa::describe(cfg.target_input)),
-    );
-    spawn_job(dialog, app, move || {
+    // Nothing is said while the write is on its way: there is no line to say it in,
+    // the panel answers in a fraction of a second or the job brings back the
+    // failure, and the window can be closed the whole time it runs.
+    spawn_job(app, dialog, move || {
         JobResult::Applied(ddc::apply(&cfg).map_err(|e| format!("{e:#}")))
     });
+    None
 }
 
-/// The monitor combo's items, off the UI thread.
-unsafe fn read_monitors(dialog: HWND, app: &mut App) {
-    app.read_started(dialog, Read::Monitors);
-    spawn_job(dialog, app, || {
+/// The monitor combo's items, off the UI thread. The combo is the thing that was
+/// waiting, so the combo is what says so.
+unsafe fn read_monitors(app: &mut App, dialog: HWND) {
+    mark_monitors(dialog, READING);
+    spawn_job(app, dialog, || {
         JobResult::DisplayList(ddc::list_displays().map_err(|e| format!("{e:#}")))
     });
 }
 
 /// The selected monitor's current input and declared input list.
-unsafe fn read_targets(dialog: HWND, app: &mut App) {
-    app.read_started(dialog, Read::Targets);
+unsafe fn read_targets(app: &mut App, dialog: HWND) {
+    mark_targets(dialog, READING);
     let pattern = app.cfg.monitor.clone();
-    spawn_job(dialog, app, move || {
+    spawn_job(app, dialog, move || {
         JobResult::Targets(ddc::read_targets(pattern.as_deref()).map_err(|e| format!("{e:#}")))
     });
+}
+
+/// Give a combo the one item this app owns, and nothing else: the state of a read
+/// rather than the answer to it. `fill_monitors` and `fill_targets` put the real
+/// items back when the answer comes.
+unsafe fn set_single_item(dialog: HWND, id: c_int, text: &str) {
+    SendDlgItemMessageW(dialog, id, CB_RESETCONTENT, 0, 0);
+    let item = wide(text);
+    SendDlgItemMessageW(dialog, id, CB_ADDSTRING, 0, item.as_ptr() as LPARAM);
+}
+
+/// The monitor combo, reduced to `reading…` or `could not read`. Selecting the
+/// item is what shows the word in the closed combo; `CB_SETCURSEL` sends no
+/// notification, so it cannot be mistaken for a chosen monitor.
+unsafe fn mark_monitors(dialog: HWND, text: &str) {
+    set_single_item(dialog, IDC_MONITOR, text);
+    SendDlgItemMessageW(dialog, IDC_MONITOR, CB_SETCURSEL, 0, 0);
+}
+
+/// The target combo's list, likewise. Its editable half is put back exactly as it
+/// was: the read is about what the panel offers, not about what the user is
+/// configured to switch to, and `CB_RESETCONTENT` clears the field's text along
+/// with the items. A read that took the number away would look like a lost setting.
+unsafe fn mark_targets(dialog: HWND, text: &str) {
+    let keep = control_text(dialog, IDC_TARGET);
+    set_single_item(dialog, IDC_TARGET, text);
+    // The item is deliberately left unselected: selecting it would put "reading…"
+    // in the field, which is the opposite of what this control has to keep saying.
+    let keep = wide(&keep);
+    SetDlgItemTextW(dialog, IDC_TARGET, keep.as_ptr());
 }
 
 /// Run `work` on its own thread and post [`WM_JOBS`] when it is done.
@@ -1374,7 +1409,7 @@ unsafe fn read_targets(dialog: HWND, app: &mut App) {
 /// when the dialog opens, and a panel that has stopped answering must not be able
 /// to stall the other one. The result is queued before the post, so the UI thread
 /// can never see a message whose payload is not there yet.
-fn spawn_job(dialog: HWND, app: &App, work: impl FnOnce() -> JobResult + Send + 'static) {
+fn spawn_job(app: &App, dialog: HWND, work: impl FnOnce() -> JobResult + Send + 'static) {
     let jobs = Arc::clone(&app.jobs);
     // `HWND` is a raw pointer, which Rust will not send across threads. The
     // number is the same pointer and is used only to post: if the window is gone
@@ -1404,34 +1439,31 @@ unsafe extern "system" fn hotkey_subclass(
     match msg {
         WM_GETDLGCODE => DLGC_WANTALLKEYS as LRESULT,
         WM_SETFOCUS => {
+            // Being focused *is* the capture state, and the caret in a read-only
+            // field says so: with no status line there is nothing else to say it
+            // in, and the caption under the field has told the user what a click
+            // means since before this did.
             let app = &mut *(state as *mut App);
             // The registration goes first: pressing the new keys while the old
             // combo is live would switch the monitor mid-capture and move the
             // keyboard to the other machine before the field saw a single key.
             app.hotkeys.suspend();
-            app.say(
-                GetParent(hwnd),
-                "press the combo, or Esc to keep the current one",
-            );
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         WM_KILLFOCUS => {
-            let app = &mut *(state as *mut App);
             // Reaching the end of a capture is any way out of the field: another
-            // control, Save, or closing the window.
-            if let Err(e) = app.hotkeys.resume() {
-                app.say(GetParent(hwnd), e.to_string());
-            }
+            // control, Save, or closing the window. The borrow is scoped so any
+            // box it leads to comes after it: `MessageBoxW` pumps messages, and
+            // the box taking the focus re-enters this same field.
+            let problem = {
+                let app = &mut *(state as *mut App);
+                app.hotkeys.resume().err().map(|e| e.to_string())
+            };
+            report(GetParent(hwnd), problem);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let app = &mut *(state as *mut App);
             let vk = wparam as u32;
-            if vk == VK_ESCAPE as u32 {
-                app.capture = None;
-                app.fill_hotkey(GetParent(hwnd));
-                return 0;
-            }
             // A bare Tab is the way out of the field: `WM_GETDLGCODE` asked for it,
             // so the dialog manager will not move the focus for us, and a capture
             // box you can only leave with a mouse is a trap. Tab with a modifier
@@ -1440,28 +1472,41 @@ unsafe extern "system" fn hotkey_subclass(
                 SendMessageW(GetParent(hwnd), WM_NEXTDLGCTL, 0, 0);
                 return 0;
             }
-            if let Some(combo) = combo_from_key(vk) {
-                if !any_modifier() {
-                    // A global hotkey with no modifier steals that key from every
-                    // window on the desktop, including the one being typed in.
-                    app.say(GetParent(hwnd), "add Ctrl, Alt, Shift or Win to it");
-                } else {
-                    // The config's own syntax goes into `capture`, the short form
-                    // into the field: what is shown is not what gets saved.
-                    let shown = combo.display();
-                    app.capture = Some(combo);
+            // Same scoping as above: a refusal is the only thing this arm says out
+            // loud, and it is said once the state is not borrowed.
+            let problem = {
+                let app = &mut *(state as *mut App);
+                if vk == VK_ESCAPE as u32 {
+                    app.capture = None;
                     app.fill_hotkey(GetParent(hwnd));
-                    app.say(GetParent(hwnd), format!("{shown} - press Save to apply"));
+                    None
+                } else if let Some(combo) = combo_from_key(vk) {
+                    if !any_modifier() {
+                        // A global hotkey with no modifier steals that key from
+                        // every window on the desktop, including the one being
+                        // typed in.
+                        Some("add Ctrl, Alt, Shift or Win to it".to_string())
+                    } else {
+                        // The config's own syntax goes into `capture` and the short
+                        // form into the field: what is shown is not what gets
+                        // saved, and Save is what puts it on the wire.
+                        app.capture = Some(combo);
+                        app.fill_hotkey(GetParent(hwnd));
+                        None
+                    }
+                } else if !is_modifier(vk) {
+                    // Silence here would look like a dead field: a modifier on its
+                    // own is still on the way to a combo, but the numpad, the media
+                    // keys and the IME keys never will be.
+                    Some(
+                        "that key has no name in a combo: use a letter, a digit, F1-F24 or an arrow"
+                            .to_string(),
+                    )
+                } else {
+                    None
                 }
-            } else if !is_modifier(vk) {
-                // Silence here would look like a dead field: a modifier on its own
-                // is still on the way to a combo, but the numpad, the media keys
-                // and the IME keys never will be.
-                app.say(
-                    GetParent(hwnd),
-                    "that key has no name in a combo: use a letter, a digit, F1-F24 or an arrow",
-                );
-            }
+            };
+            report(GetParent(hwnd), problem);
             // Swallowed either way, so a bare modifier cannot put a character in
             // the field and Enter cannot press Save by mistake.
             0
@@ -1615,6 +1660,36 @@ unsafe fn app_mut(dialog: HWND) -> Option<&'static mut App> {
 /// and after `WM_NCDESTROY` dropped it.
 unsafe fn app_of(dialog: HWND) -> *mut App {
     GetWindowLongPtrW(dialog, DWLP_USER) as *mut App
+}
+
+/// Put up whatever a handler brought back, unless it brought back nothing. Every
+/// handler in this file ends this way: the message is worked out while `App` is
+/// borrowed and said after it is not, because `MessageBoxW` pumps messages and a
+/// second look at this window inside that loop would borrow the state again.
+fn report(dialog: HWND, problem: Option<String>) {
+    if let Some(text) = problem {
+        error_dialog(dialog, &text);
+    }
+}
+
+/// Say something the user has to act on, in a dialog titled with the app, because
+/// the window has no room left to say it in: there is no status text anywhere, and
+/// a failed save, a refused hotkey and a failed reset are all the user would
+/// otherwise never learn happened. The same words go to the log, so they are still
+/// there after the box has been dismissed - which is the whole reason a modal
+/// replaces what used to be a line of static.
+fn error_dialog(dialog: HWND, text: &str) {
+    log(text);
+    let message = wide(text);
+    let title = wide(APP_TITLE);
+    unsafe {
+        MessageBoxW(
+            dialog,
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_ICONERROR | MB_OK,
+        );
+    }
 }
 
 /// The text of an edit, or of a combo's edit half. 256 units is far past what

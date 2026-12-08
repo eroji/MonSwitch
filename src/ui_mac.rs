@@ -9,9 +9,15 @@
 //! the dialog and the tray icon.
 //!
 //! The window is meant to be closed most of the time and the menu bar item is the
-//! only way back in, so nothing about closing the window ends the process:
-//! `windowShouldClose:` hides it, and the application delegate says the last
-//! window closing is no reason to quit. Only the menu's Quit stops the hotkey.
+//! only way back in, but closing this one is the end of the process: the red button
+//! asks "Quit MonSwitch?" and quits, because a close button that only hides a
+//! window the user cannot get back from the Dock reads as a broken button. The
+//! menu's Quit ends it without asking.
+//!
+//! There is no status text. Progress is drawn inside the control that is waiting
+//! (`reading…` as the monitor popup's only item, `could not read` when the read
+//! failed) and anything the user has to act on is an alert, because a window this
+//! small is looked at, not read.
 //!
 //! DDC/CI is why there are job threads here too: a VCP read or write can block
 //! for a second on a panel that has stopped answering and tens of seconds on one
@@ -31,8 +37,8 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSButton, NSColor,
     NSComboBox, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-    NSFont, NSImage, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem, NSPopUpButton,
-    NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSTextFieldBezelStyle,
+    NSFont, NSImage, NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton, NSStackView,
+    NSStatusBar, NSStatusItem, NSTextField, NSTextFieldBezelStyle,
     NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask,
 };
@@ -47,15 +53,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-/// What the status line says while each background read is in flight. Only the
-/// oldest one still running is named: the window starts both at once and either
-/// can answer first, so the line says "reading the monitor's inputs" from the
-/// moment the monitor list arrives until the panel does.
-const READING_MONITORS: &str = "reading monitors\u{2026}";
-const READING_TARGETS: &str = "reading the monitor\u{2019}s inputs\u{2026}";
+/// What a control says while its read is in flight, and what it says when the read
+/// came back with nothing. There is no status line to write either of them in, so
+/// the control that owes the user an answer is the one that carries the news, and a
+/// failed read says so in the field it could not fill rather than in an alert the
+/// user would have to dismiss before seeing anything.
+const READING: &str = "reading\u{2026}";
+const COULD_NOT_READ: &str = "could not read";
 
-/// Window title and menu bar tooltip.
-const APP_TITLE: &str = "monswitch";
+/// Window title, menu bar tooltip, the title of the menu bar menu and the title of
+/// every alert this file puts up.
+const APP_TITLE: &str = "MonSwitch";
 
 /// The `NSDistributedNotificationCenter` name a second launch uses to ask the
 /// running instance, in another process, to show its window. Reverse-DNS on
@@ -71,15 +79,19 @@ const SHOW_NOTIFICATION: &str = "io.dotslash.monswitch.show-settings";
 /// drift.
 const AGENT_LABEL: &str = "io.dotslash.monswitch";
 
-/// Width of everything wide in the window: the monitor popup, the target combo,
-/// the capture field and the status label. Fixed rather than derived, because the
-/// monitor names DDC/CI reports are as long as they like, and a window that
-/// changes width when the panel answers is a window whose buttons move.
+/// Width of everything wide in the window: the monitor popup, the target combo and
+/// the capture field. Fixed rather than derived, because the monitor names DDC/CI
+/// reports are as long as they like, and a window that changes width when the panel
+/// answers is a window whose buttons move. The window is this plus the two side
+/// insets and nothing else: the stack view is the content view, so its
+/// `fittingSize` is the window's, and there is no spare room to the right.
 const CONTENT_WIDTH: f64 = 380.0;
 
-/// The window stack's padding and the gap between its rows.
-const EDGE_INSET: f64 = 20.0;
-const ROW_SPACING: f64 = 12.0;
+/// The window stack's padding and the gap between its rows. Both are what the
+/// layout was shrunk to: the rows are the whole window now that nothing reserves
+/// space for a status block under them.
+const EDGE_INSET: f64 = 12.0;
+const ROW_SPACING: f64 = 8.0;
 
 /// The caption column and the gaps inside a row.
 const CAPTION_WIDTH: f64 = 78.0;
@@ -90,11 +102,8 @@ const CAPTION_GAP: f64 = 8.0;
 const CONTROL_WIDTH: f64 = CONTENT_WIDTH - CAPTION_WIDTH - CAPTION_GAP;
 const FIELD_SPACING: f64 = 8.0;
 
-/// Secondary text: the two hints and the status line.
+/// Secondary text: the two hints.
 const SMALL_FONT: f64 = 11.0;
-
-/// Three lines of it, which is the height the status block is reserved at.
-const STATUS_BLOCK: f64 = 42.0;
 
 /// How often the job queue is drained on the main thread.
 ///
@@ -137,35 +146,15 @@ enum JobResult {
     Applied(Result<String, String>),
 }
 
-/// A background read the window can have in flight, and the line the status
-/// shows while it is the oldest one outstanding.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Read {
-    /// `ddc::list_displays`: the monitor popup's items.
-    Monitors,
-    /// `ddc::read_targets`: the current input and the list the panel declares.
-    Targets,
-}
-
-impl Read {
-    /// What the status line says while this read is being waited for.
-    fn text(self) -> &'static str {
-        match self {
-            Read::Monitors => READING_MONITORS,
-            Read::Targets => READING_TARGETS,
-        }
-    }
-}
-
 /// Everything the window owns. One of these, in a `RefCell`, reached through the
 /// application delegate's ivars: there is no global, so a second window cannot
 /// exist by accident and no callback can hold a stale reference.
 ///
 /// The `RefCell` is how objc2 says "mutate from `&self`": an Objective-C method
 /// is handed `&self`, never `&mut self`, so the mutability has to be interior.
-/// Nothing borrows across a call that pumps messages - the one place that could,
-/// the Reset confirmation, asks its question before borrowing - so a borrow can
-/// never be re-entered.
+/// Nothing borrows across a call that pumps messages - the alerts ask their
+/// question after the borrow is over, which is the only way a modal loop can be
+/// entered from here - so a borrow can never be re-entered.
 struct State {
     /// The live hotkey registration. Created before the window: the UI can only
     /// offer what the controller can honour.
@@ -174,21 +163,6 @@ struct State {
     cfg: Config,
     /// What is on disk and registered: the state a failed save rolls back to.
     saved_cfg: Config,
-    /// Last status line, so a control refresh can put it back.
-    status: String,
-    /// The reads whose results have not arrived yet, oldest first. The window
-    /// opens two at once and either can answer first, so "is anything still
-    /// being read?" has to be answered from this list and not from what the
-    /// status line says: the first answer must not blank the line the second
-    /// read is still entitled to, and showing the window again can put a second
-    /// pair in flight before the first has been collected.
-    reads: Vec<Read>,
-    /// The status line is one of the reading texts, which is the only case in
-    /// which a read may overwrite or clear it. Every other line - the config
-    /// error that opened the window, a failed save, a switch that worked - is a
-    /// message the user has not read yet, and `say` takes the line back from the
-    /// reads when it puts one up.
-    reading: bool,
     /// The monitor popup's items, index for index.
     displays: Vec<ddc::DisplayEntry>,
     /// The last read of the monitor the popup names.
@@ -206,8 +180,9 @@ struct State {
 /// at which a window may be built.
 struct Ivars {
     state: RefCell<State>,
-    /// Opened with the config, kept hidden by the close button for the menu bar
-    /// item to reopen.
+    /// Built once, at launch. The menu bar item's Settings… shows it and a plain
+    /// launch shows it on its own; closing it ends the process, so this reference
+    /// lives as long as the app does and `Retained` is what keeps it addressable.
     window: OnceCell<Retained<NSWindow>>,
     /// Held for the life of the process: dropping the item removes the icon.
     status_item: OnceCell<Retained<NSStatusItem>>,
@@ -222,10 +197,13 @@ struct Ivars {
     /// Tick means "this binary has a LaunchAgent", which Save is what makes true.
     /// The Windows dialog's control of the same job is `IDC_AUTOSTART`, 1011.
     autostart: OnceCell<Retained<NSButton>>,
-    status: OnceCell<Retained<NSTextField>>,
-    /// Set when the config or the hotkey needs the user: the window shows itself
-    /// instead of sitting invisible on a broken setup.
+    /// Show the window as soon as it is built: a plain launch asks for that, and a
+    /// setup the app cannot run without needs the user whatever started it.
     show_at_launch: Cell<bool>,
+    /// Why the hotkey does not work yet, in the words an alert says out loud.
+    /// Empty means the app came up healthy. There is no status label left to put
+    /// this in the window with, so `build` shows it as a dialog instead.
+    startup_note: RefCell<String>,
 }
 
 define_class!(
@@ -254,8 +232,11 @@ define_class!(
             self.build();
         }
 
-        /// Closing the window hides it, and a menu bar app with no open window is
-        /// the normal state: quitting here would take the hotkey with it.
+        /// A menu bar app with no open window is the normal state, and the close
+        /// that ends the app has already called `terminate:` by then. Answering
+        /// `false` keeps the last word with the app rather than with AppKit's
+        /// default, so a close that gets through without an answer still leaves the
+        /// hotkey registered.
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn terminates_after_last_window_closed(&self, _app: &NSApplication) -> bool {
             false
@@ -265,12 +246,23 @@ define_class!(
     // SAFETY: `windowShouldClose:` has the declared signature and the protocol
     // requires nothing else.
     unsafe impl NSWindowDelegate for App {
-        /// The close button hides. Answering `false` is what stops AppKit from
-        /// closing a window that this object holds a `Retained` to.
+        /// The red button is the window's way out, so it is: it asks, and a yes
+        /// ends the process. Answering `false` keeps the window for the Cancel
+        /// case, which is also what stops AppKit closing a window this object holds
+        /// a `Retained` to. Nothing here merely hides: macOS puts no Close button
+        /// on a window like this one, and a red button that only hides a window the
+        /// user cannot reopen from the Dock is the button that does nothing.
         #[unsafe(method(windowShouldClose:))]
-        fn window_should_close(&self, window: &NSWindow) -> bool {
-            self.hide(window);
-            false
+        fn window_should_close(&self, _window: &NSWindow) -> bool {
+            // No early `return`: the macro converts the trailing expression to
+            // AppKit's `BOOL`, and a `return false;` in the body is a plain `bool`.
+            if self.ask_quit() {
+                log("quitting from the window's close button");
+                NSApplication::sharedApplication(self.mtm()).terminate(None);
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -295,7 +287,10 @@ define_class!(
 
         #[unsafe(method(save:))]
         fn save_clicked(&self, _sender: &NSButton) {
-            self.save();
+            // `save` hands back the failure to report and nothing else: the borrow
+            // of `State` has to be over before an alert runs its modal loop.
+            let problem = self.save();
+            self.report(problem);
         }
 
         #[unsafe(method(reset:))]
@@ -304,7 +299,8 @@ define_class!(
             // modal loop, and a borrow held across that could be re-entered by the
             // drain timer firing.
             if self.ask_reset() {
-                self.reset();
+                let problem = self.reset();
+                self.report(problem);
             }
         }
 
@@ -315,11 +311,12 @@ define_class!(
 
         #[unsafe(method(switchNow:))]
         fn switch_now_clicked(&self, _sender: &AnyObject) {
-            self.switch_now();
+            let problem = self.switch_now();
+            self.report(problem);
         }
 
-        /// The only way out of the process, which is why it is the one control
-        /// that does not merely hide something.
+        /// The way out of the process that does not ask first, which is why it is
+        /// the entry that says plainly what it is about to do.
         #[unsafe(method(quitMonswitch:))]
         fn quit(&self, _sender: &AnyObject) {
             log("quitting from the menu bar menu");
@@ -345,48 +342,51 @@ define_class!(
             if taken.is_empty() {
                 return;
             }
-            let mut state = self.ivars().state.borrow_mut();
-            for job in taken {
-                match job {
-                    JobResult::DisplayList(Ok(displays)) => {
-                        self.read_done(&mut state, Read::Monitors);
-                        state.displays = displays;
-                        self.fill_monitors(&mut state);
-                    }
-                    JobResult::Targets(Ok(targets)) => {
-                        self.read_done(&mut state, Read::Targets);
-                        state.targets = targets;
-                        self.fill_targets(&mut state);
-                    }
-                    JobResult::Applied(Ok(panel)) => {
-                        let value = state.saved_cfg.target_input;
-                        self.say(&mut state, format!("switched to {}", vesa::describe(value)));
-                        // The panel, in the log, because a status line the user
-                        // has already read is no use an hour later, and because
-                        // two identical panels otherwise log the same sentence.
-                        log(&format!(
-                            "switched input to {target} on {panel}",
-                            target = vesa::describe(value),
-                        ));
-                    }
-                    // The read is over either way, and the failure is the more
-                    // important thing to say: it goes up even if it has just
-                    // overwritten the other read's line, which the other read will
-                    // not take back (`say` has taken the line out of the reads'
-                    // hands).
-                    JobResult::DisplayList(Err(e)) => {
-                        self.read_done(&mut state, Read::Monitors);
-                        self.say(&mut state, e)
-                    }
-                    JobResult::Targets(Err(e)) => {
-                        self.read_done(&mut state, Read::Targets);
-                        self.say(&mut state, e)
-                    }
-                    JobResult::Applied(Err(e)) => {
-                        self.say(&mut state, format!("switch failed: {e}"))
+            let problem = {
+                let mut state = self.ivars().state.borrow_mut();
+                let mut problem = None;
+                for job in taken {
+                    match job {
+                        JobResult::DisplayList(Ok(displays)) => {
+                            state.displays = displays;
+                            self.fill_monitors(&mut state);
+                        }
+                        JobResult::Targets(Ok(targets)) => {
+                            state.targets = targets;
+                            self.fill_targets(&mut state);
+                        }
+                        JobResult::Applied(Ok(panel)) => {
+                            // The panel, in the log, because a line in a window the
+                            // user may not even have open is no use an hour later,
+                            // and because two identical panels otherwise log the
+                            // same sentence.
+                            let value = state.saved_cfg.target_input;
+                            log(&format!(
+                                "switched input to {target} on {panel}",
+                                target = vesa::describe(value),
+                            ));
+                        }
+                        // A read that failed says so in the control it could not
+                        // fill and keeps the reason for the log: an alert here
+                        // would interrupt a window that is only trying to show
+                        // itself, and would not say which of the two reads broke.
+                        JobResult::DisplayList(Err(e)) => {
+                            log(&format!("could not read the monitors: {e}"));
+                            self.mark_monitors(COULD_NOT_READ);
+                        }
+                        JobResult::Targets(Err(e)) => {
+                            log(&format!("could not read the monitor: {e}"));
+                            self.mark_targets(COULD_NOT_READ);
+                        }
+                        // A switch is an answer to something the user asked for, and
+                        // the window may be closed while it is in flight, so it has
+                        // to be an alert.
+                        JobResult::Applied(Err(e)) => problem = Some(format!("switch failed: {e}")),
                     }
                 }
-            }
+                problem
+            };
+            self.report(problem);
         }
 
         /// A second launch asked this, the running instance, to show its window.
@@ -735,9 +735,9 @@ impl CaptureField {
         self.setEditable(false);
         self.setSelectable(false);
         self.setBezelStyle(NSTextFieldBezelStyle::SquareBezel);
-        self.setToolTip(Some(&ns_str(
-            "Click, then press the combo you want monswitch to answer to.",
-        )));
+        self.setToolTip(Some(&ns_str(&format!(
+            "Click, then press the combo you want {APP_TITLE} to answer to."
+        ))));
         self.setStringValue(&ns_str("\u{2014}"));
         fixed_width(self, CONTROL_WIDTH);
         self.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -747,7 +747,12 @@ impl CaptureField {
 impl App {
     /// One of these, alive for the whole process: `NSApplication` holds its
     /// delegate weakly, so whoever owns the run loop keeps the reference.
-    fn new(mtm: MainThreadMarker, state: State, show_at_launch: bool) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        state: State,
+        show_at_launch: bool,
+        startup_note: String,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             state: RefCell::new(state),
             window: OnceCell::new(),
@@ -758,8 +763,8 @@ impl App {
             target_values: RefCell::new(Vec::new()),
             capture: OnceCell::new(),
             autostart: OnceCell::new(),
-            status: OnceCell::new(),
             show_at_launch: Cell::new(show_at_launch),
+            startup_note: RefCell::new(startup_note),
         });
         // SAFETY: `init` takes no argument and returns the receiver.
         unsafe { msg_send![super(this), init] }
@@ -785,7 +790,6 @@ impl App {
         let capture = CaptureField::new(mtm, self);
         capture.configure();
         let current = value_label(mtm);
-        let status = wrapped_label(mtm, CONTENT_WIDTH);
 
         let buttons = NSStackView::new(mtm);
         buttons.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
@@ -836,7 +840,8 @@ impl App {
             right: EDGE_INSET,
         });
         // The window's order, which is the Windows dialog's: pick the panel, see
-        // where it is now, pick where to go, set the key.
+        // where it is now, pick where to go, set the key, then the login box, then
+        // the buttons as the last row - so the window ends where its controls do.
         stack.addArrangedSubview(&labelled_row(mtm, "Monitor", &monitors));
         stack.addArrangedSubview(&labelled_row(mtm, "Current input", &current));
         stack.addArrangedSubview(&labelled_row(mtm, "Target input", &targets));
@@ -845,18 +850,15 @@ impl App {
         // field it is about, not under the field's name.
         stack.addArrangedSubview(&labelled_row(mtm, "", &hint));
         stack.addArrangedSubview(&switch_hint);
-        stack.addArrangedSubview(&buttons);
         stack.addArrangedSubview(&autostart);
-        stack.addArrangedSubview(&status);
+        stack.addArrangedSubview(&buttons);
 
         // SAFETY: `initWithContentRect:` is the window's designated initialiser,
         // the rect is a placeholder until `fittingSize` decides the real one, and
         // leaving `Resizable` out of the mask is what stops the content being
         // dragged to a size this layout was not built for. `Miniaturizable` is out
-        // too, so there is no minimise button to send this drawer to the Dock: if
-        // it is ever added, the window must `orderOut:` on miniaturisation the way
-        // `windowShouldClose:` hides on close, or the app grows a Dock tile the
-        // user never asked for.
+        // too, so there is no minimise button to send this drawer to the Dock, and
+        // `Closable` is the window's way out: `windowShouldClose:` asks, then quits.
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
@@ -866,15 +868,17 @@ impl App {
                 false,
             )
         };
-        // SAFETY: required for any window not owned by a window controller:
-        // without it, closing releases the storage this object holds a `Retained`
-        // to, and the next show would use it.
+        // SAFETY: required for any window not owned by a window controller: without
+        // it, a close AppKit gets to before `terminate:` releases the storage this
+        // object holds a `Retained` to, and the next show would use it.
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(&ns_str(APP_TITLE));
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         window.setContentView(Some(&stack));
-        // Sized to its content, then parked: the stack knows how tall the status
-        // label needs to be once it has been given a width to wrap at.
+        // Sized to its content, then parked. The stack view is the content view, so
+        // this is the rows plus their spacing plus one inset on each side: the
+        // window is exactly as wide as its widest row and exactly as tall as its
+        // last button, with nothing dead to the right of the controls or under them.
         window.setContentSize(stack.fittingSize());
         window.center();
 
@@ -892,8 +896,11 @@ impl App {
         }
         // Setting the item's menu is what makes a plain click open it: the item
         // then needs no action of its own, and left and right click behave the
-        // same way.
+        // same way. The title is the app's name: a status-item menu shows no title
+        // of its own, but the accessibility tree and anything the system surfaces
+        // say MonSwitch rather than an empty string.
         let menu = NSMenu::new(mtm);
+        menu.setTitle(&ns_str(APP_TITLE));
         menu.addItem(&menu_item(
             mtm,
             "Settings\u{2026}",
@@ -915,7 +922,6 @@ impl App {
         let _ = ivars.targets.set(targets);
         let _ = ivars.capture.set(capture);
         let _ = ivars.autostart.set(autostart);
-        let _ = ivars.status.set(status);
 
         // Every hundred milliseconds for the life of the process: the queue is
         // empty unless a read is in flight, and a timer restarted per job would be
@@ -966,78 +972,99 @@ impl App {
             // left empty on purpose for the same reason - its entries are what the
             // read is for.
             self.fill_targets(&mut state);
-            // The status `run` worked out (a missing or broken config, a refused
-            // hotkey) goes up as it stands; a clean start leaves the line empty,
-            // which is what lets the two reads below say what they are reading.
-            let pending = std::mem::take(&mut state.status);
-            self.say(&mut state, pending);
+        }
+
+        // The window opens on a plain launch, and on a start whose config or hotkey
+        // needs the user; `run` has worked out which this is. Opening it reads the
+        // monitors, so the reads are started here only when the window stays shut -
+        // doing both would ask every panel the same question twice before the first
+        // answer could arrive.
+        if ivars.show_at_launch.get() {
+            self.show_window();
+        } else {
+            let mut state = ivars.state.borrow_mut();
             self.read_monitors(&mut state);
             self.read_targets(&mut state);
         }
 
-        // Hidden unless the config needs the user or the hotkey would not take.
-        if ivars.show_at_launch.get() {
-            self.show_window();
+        // Why the key does not work yet, in an alert: there is no status label left
+        // to say it in, and a first run that opened a silent window on an empty
+        // config told the user nothing.
+        let note = ivars.startup_note.borrow().clone();
+        if !note.is_empty() {
+            self.alert(&note);
         }
     }
 
-    /// A read is on its way: take the line for it, unless the line is holding a
-    /// message the user has not read yet. The oldest read in flight is the one
-    /// named, so the second read starting leaves the first one's line standing.
-    fn read_started(&self, state: &mut State, read: Read) {
-        state.reads.push(read);
-        self.show_reading(state);
+    /// An alert the user has to act on, titled with the app: a save that failed, a
+    /// hotkey another app owns, a reset that could not be written. The window has no
+    /// room to say any of them, and a thing the user clicked that did not happen
+    /// cannot be left to the log file. The same words go to the log, because an
+    /// alert dismissed without reading is exactly the line nobody has to lose.
+    ///
+    /// No caller may hold `State` while this runs: `runModal` pumps the run loop,
+    /// and the drain timer firing inside it would borrow the state a second time.
+    fn alert(&self, text: &str) {
+        log(text);
+        let app = NSApplication::sharedApplication(self.mtm());
+        // An accessory app is not front, and an alert behind the user's window is an
+        // alert nobody sees. Deprecated in macOS 14 in favour of `activate`, which
+        // does not exist before it, so this is the one call every release the binary
+        // runs on has.
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        let alert = NSAlert::new(self.mtm());
+        alert.setAlertStyle(NSAlertStyle::Critical);
+        alert.setMessageText(&ns_str(APP_TITLE));
+        alert.setInformativeText(&ns_str(text));
+        alert.addButtonWithTitle(&ns_str("OK"));
+        alert.runModal();
     }
 
-    /// A read has answered, with the list or with a failure: either way the window
-    /// is not waiting for it any more, and the line moves to the read still in
-    /// flight or back to empty when none is.
-    fn read_done(&self, state: &mut State, read: Read) {
-        // Remove one, not all: showing the window again can put a second list read
-        // in flight while the first is still running, and each answer pays for
-        // exactly one of them.
-        if let Some(at) = state.reads.iter().position(|running| *running == read) {
-            state.reads.remove(at);
+    /// Show what a handler brought back, unless it brought back nothing. Every
+    /// handler in this file ends this way: the message is worked out while `State`
+    /// is borrowed and said after it is not.
+    fn report(&self, problem: Option<String>) {
+        if let Some(text) = problem {
+            self.alert(&text);
         }
-        self.show_reading(state);
     }
 
-    /// Draw the status line the reads are owed: the oldest one still in flight,
-    /// or nothing at all once the last has answered. Only a line that is empty or
-    /// already a read's is drawn over - a config error, a failed save or a
-    /// finished switch is a message the user has not read, and `say` has already
-    /// taken the line out of the reads' hands by setting `reading` to false.
-    fn show_reading(&self, state: &mut State) {
-        let text = match state.reads.first() {
-            Some(read) => read.text(),
-            None => "",
+    /// The monitor popup, reduced to one line: `reading…` while the enumeration is
+    /// in flight, `could not read` when it failed. Selecting it is what shows the
+    /// word in the closed popup; `fill_monitors` puts the real items back when an
+    /// answer comes.
+    fn mark_monitors(&self, text: &str) {
+        let Some(popup) = self.ivars().monitors.get() else {
+            return;
         };
-        if state.reading || state.status.is_empty() {
-            self.say(state, text);
-            state.reading = !text.is_empty();
-        }
+        popup.removeAllItems();
+        popup.addItemWithTitle(&ns_str(text));
+        popup.selectItemAtIndex(0);
     }
 
-    /// Put `text` in the status line and keep it as the window's state.
-    fn say(&self, state: &mut State, text: impl Into<String>) {
-        state.status = text.into();
-        // Nothing a read is waiting for can explain this line away: from now on
-        // only the user can change it. `show_reading` claims it back for a read
-        // that is still in flight, after its own call to this.
-        state.reading = false;
-        if let Some(label) = self.ivars().status.get() {
-            label.setStringValue(&NSString::from_str(&state.status));
-        }
-    }
-
-    /// A save or reset that failed: the same words in the status line and in the
-    /// log. A status line the user clicks past leaves nothing behind, and a
-    /// refused write is precisely the message someone has to diagnose afterwards
-    /// from the file alone.
-    fn fail(&self, state: &mut State, text: impl Into<String>) {
-        let text = text.into();
-        log(&text);
-        self.say(state, text);
+    /// The target combo's list, likewise. The field's own text is put back exactly
+    /// as it was: the read is about what the panel offers, not about what the user
+    /// is configured to switch to, and `removeAllItems` takes the value with it. A
+    /// read that hid the number would look like a lost setting.
+    fn mark_targets(&self, text: &str) {
+        let Some(combo) = self.ivars().targets.get() else {
+            return;
+        };
+        let keep = combo.stringValue().to_string();
+        combo.removeAllItems();
+        // The item is deliberately left unselected: selecting it would put
+        // "reading…" in the field, which is the opposite of what this control has
+        // to keep saying.
+        // SAFETY: `addItemWithObjectValue:` retains the string it is given and only
+        // ever reads it as the item's text; the combo owns its items from here on,
+        // so the temporary `NSString` can go at the end of the call.
+        unsafe { combo.addItemWithObjectValue(&ns_str(text)) };
+        combo.setStringValue(&ns_str(&keep));
+        // And the value map goes with the items it describes: an index into a list
+        // that is not on screen would otherwise answer for a number the user never
+        // saw. `fill_targets` puts a real one back with the real items.
+        *self.ivars().target_values.borrow_mut() = Vec::new();
     }
 
     /// Is the "Start at login" box ticked? Read at Save and never copied into
@@ -1070,20 +1097,6 @@ impl App {
         let mut state = self.ivars().state.borrow_mut();
         self.read_monitors(&mut state);
         self.read_targets(&mut state);
-    }
-
-    /// Put the window away. The hotkey is re-registered on the way out rather than
-    /// left to whatever closing does to the focus: if the capture field still had
-    /// it, the combo is unregistered, and a menu bar app whose hotkey died because
-    /// somebody clicked the close button is the exact failure this design is not
-    /// allowed to have. `resume` is a no-op when the combo is already live.
-    fn hide(&self, window: &NSWindow) {
-        let mut state = self.ivars().state.borrow_mut();
-        if let Err(e) = state.hotkeys.resume() {
-            let text = e.to_string();
-            self.say(&mut state, text);
-        }
-        window.orderOut(None);
     }
 
     /// Fill the monitor popup, selecting the panel the config names.
@@ -1238,10 +1251,10 @@ impl App {
         }
     }
 
-    /// The monitor popup's items, off the main thread. The read says what it is
-    /// doing until the answer arrives.
+    /// The monitor popup's items, off the main thread. The popup is the thing that
+    /// was waiting, so the popup is what says so.
     fn read_monitors(&self, state: &mut State) {
-        self.read_started(state, Read::Monitors);
+        self.mark_monitors(READING);
         self.spawn_job(state, || {
             JobResult::DisplayList(ddc::list_displays().map_err(|e| format!("{e:#}")))
         });
@@ -1249,7 +1262,7 @@ impl App {
 
     /// The selected monitor's current input and declared input list, likewise.
     fn read_targets(&self, state: &mut State) {
-        self.read_started(state, Read::Targets);
+        self.mark_targets(READING);
         let pattern = state.cfg.monitor.clone();
         self.spawn_job(state, move || {
             JobResult::Targets(ddc::read_targets(pattern.as_deref()).map_err(|e| format!("{e:#}")))
@@ -1259,29 +1272,24 @@ impl App {
     /// "Switch now": the menu's job is to start it, the worker's to write the
     /// monitor. `delay_ms` is deliberately not waited here - that grace period
     /// exists for the hotkey, whose keys are still down when it fires.
-    fn switch_now(&self) {
-        let mut state = self.ivars().state.borrow_mut();
+    ///
+    /// Returns what the user has to be told in an alert; the write itself is silent
+    /// while it runs, because the window may not even be open to hear it in.
+    fn switch_now(&self) -> Option<String> {
+        let state = self.ivars().state.borrow_mut();
         let cfg = state.saved_cfg.clone();
         // The same refusal Save and the CLI apply: 0 is the template's "unset", and
         // on some panels writing 0 to Input Select means no source at all.
         if cfg.target_input == 0 {
-            self.say(
-                &mut state,
-                "target_input is 0: pick the input the other machine uses",
-            );
-            return;
+            return Some("target_input is 0: pick the input the other machine uses".to_string());
         }
-        self.say(
-            &mut state,
-            format!("switching to {}", vesa::describe(cfg.target_input)),
-        );
-        // The worker writes the monitor and brings back the panel it landed on;
-        // the status line keeps saying the value the user asked for, and the panel
-        // goes to the log, which is what gets sent in when a hotkey moves the
+        // The worker writes the monitor and brings back the panel it landed on; the
+        // panel goes to the log, which is what gets sent in when a hotkey moves the
         // wrong screen.
         self.spawn_job(&state, move || {
             JobResult::Applied(ddc::apply(&cfg).map_err(|e| format!("{e:#}")))
         });
+        None
     }
 
     /// Write the controls to the config file, then put the captured combo on the
@@ -1289,7 +1297,12 @@ impl App {
     /// disagree: the worker that handles a press re-reads the file, so a config
     /// saved with a hotkey that was refused would switch to a target the user never
     /// agreed to.
-    fn save(&self) {
+    ///
+    /// Returns the sentence the user has to be told, in an alert, by the caller:
+    /// `State` cannot be borrowed while `runModal` pumps the run loop. A save that
+    /// worked says nothing in the window - the hotkey field has changed and the log
+    /// has the rest.
+    fn save(&self) -> Option<String> {
         // Take the keyboard away first, for two reasons. `stringValue` is what the
         // control holds, not what is sitting in an open field editor, so a
         // Return-to-Save with the target field half-edited would save the old
@@ -1322,7 +1335,8 @@ impl App {
             Ok(value) => value,
             // Not a number: so the field is empty or holds something the user
             // typed that is not a value. An item's position in the list is the
-            // other way to a value.
+            // other way to a value - and the list is empty while a read is in
+            // flight, which is the same answer as "nothing picked yet".
             Err(_) => {
                 let index = self
                     .ivars()
@@ -1332,8 +1346,7 @@ impl App {
                 match self.ivars().target_values.borrow().get(index as usize) {
                     Some(value) => *value,
                     None => {
-                        self.fail(&mut state, format!("target input: {}", vesa::TYPED_HINT));
-                        return;
+                        return Some(format!("target input: {}", vesa::TYPED_HINT));
                     }
                 }
             }
@@ -1341,8 +1354,7 @@ impl App {
         // 0 is the template's "not set yet"; the CLI refuses to switch with it, and
         // on some panels writing 0 to Input Select means no source at all.
         if target == 0 {
-            self.fail(&mut state, "0 means unset: pick the input to switch to");
-            return;
+            return Some("0 means unset: pick the input to switch to".to_string());
         }
 
         let next = Config {
@@ -1357,11 +1369,7 @@ impl App {
         };
         let path = config::config_path();
         if let Err(e) = config::save(&next) {
-            self.fail(
-                &mut state,
-                format!("could not write {}: {e}", path.display()),
-            );
-            return;
+            return Some(format!("could not write {}: {e}", path.display()));
         }
 
         match state.hotkeys.apply(&next.hotkey) {
@@ -1377,13 +1385,10 @@ impl App {
                 // live, so the save did happen.
                 log(&format!("saved: {shown} -> {}", vesa::describe(target)));
                 match set_autostart(self.autostart_checked()) {
-                    Ok(()) => self.say(
-                        &mut state,
-                        format!("{shown} switches to {}", vesa::describe(target)),
-                    ),
+                    Ok(()) => None,
                     Err(e) => {
                         log(&format!("autostart failed: {e:#}"));
-                        self.say(&mut state, format!("saved, but autostart did not: {e:#}"));
+                        Some(format!("saved, but autostart did not: {e:#}"))
                     }
                 }
             }
@@ -1396,15 +1401,12 @@ impl App {
                 if let Err(rollback) = config::save(&state.saved_cfg) {
                     // Now they genuinely do disagree, and the user has to be told
                     // which one to fix by hand.
-                    self.fail(
-                        &mut state,
-                        format!(
-                            "{e}; and {} could not be put back: {rollback}",
-                            path.display()
-                        ),
-                    );
+                    Some(format!(
+                        "{e}; and {} could not be put back: {rollback}",
+                        path.display()
+                    ))
                 } else {
-                    self.fail(&mut state, format!("not saved: {e}"));
+                    Some(format!("not saved: {e}"))
                 }
             }
         }
@@ -1416,7 +1418,9 @@ impl App {
     fn ask_reset(&self) -> bool {
         let alert = NSAlert::new(self.mtm());
         alert.setAlertStyle(NSAlertStyle::Warning);
-        alert.setMessageText(&ns_str("Reset monswitch to its default settings?"));
+        alert.setMessageText(&ns_str(&format!(
+            "Reset {APP_TITLE} to its default settings?"
+        )));
         alert.setInformativeText(&ns_str("Your current config is replaced."));
         alert.addButtonWithTitle(&ns_str("Reset"));
         alert.addButtonWithTitle(&ns_str("Cancel"));
@@ -1425,32 +1429,37 @@ impl App {
         alert.runModal() == NSAlertFirstButtonReturn
     }
 
+    /// The close-button confirmation. `Quit` is the first button because that is
+    /// what the red button means here, and `false` for Cancel and any other way out.
+    fn ask_quit(&self) -> bool {
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&ns_str(&format!("Quit {APP_TITLE}?")));
+        alert.addButtonWithTitle(&ns_str("Quit"));
+        alert.addButtonWithTitle(&ns_str("Cancel"));
+        alert.runModal() == NSAlertFirstButtonReturn
+    }
+
     /// Rewrite the shipped template and read it back: the way out of a
-    /// hand-corrupted file without leaving the app.
-    fn reset(&self) {
+    /// hand-corrupted file without leaving the app. As in `save`, the answer is the
+    /// failure to put up an alert for, and silence means it worked.
+    fn reset(&self) -> Option<String> {
         let mut state = self.ivars().state.borrow_mut();
         let path = config::config_path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Err(e) = std::fs::write(&path, config::template()) {
-            let text = format!("could not write {}: {e}", path.display());
-            self.fail(&mut state, text);
-            return;
+            return Some(format!("could not write {}: {e}", path.display()));
         }
         let fresh = match config::load_status() {
             LoadStatus::Ok(cfg) => cfg,
             // The template went through a moment ago, so this is a filesystem or a
             // permissions problem, and the path is the useful part of the message.
             LoadStatus::Missing(at) => {
-                let text = format!("{} vanished as it was written", at.display());
-                self.fail(&mut state, text);
-                return;
+                return Some(format!("{} vanished as it was written", at.display()));
             }
             LoadStatus::Invalid(at, msg) => {
-                let text = format!("{}: {msg}", at.display());
-                self.fail(&mut state, text);
-                return;
+                return Some(format!("{}: {msg}", at.display()));
             }
         };
         state.cfg = fresh.clone();
@@ -1461,39 +1470,37 @@ impl App {
         self.fill_targets(&mut state);
         // The template's combo is now the one the file names. If another app owns
         // those keys the template stays on disk - that is what a reset is for - but
-        // the status line says the key is not live yet.
+        // the user is told the key is not live yet.
         if let Err(e) = state.hotkeys.apply(&fresh.hotkey) {
-            let text = format!("reset, but the hotkey is not live: {e}");
-            self.fail(&mut state, text);
-            return;
+            return Some(format!("reset, but the hotkey is not live: {e}"));
         }
         let shown = combo_text(&fresh.hotkey);
-        self.say(&mut state, format!("reset to defaults; {shown} is live"));
-        log("reset the config to the template");
+        log(&format!(
+            "reset the config to the template; {shown} is live"
+        ));
         // The template names a monitor, so the input list has to be read again.
         self.read_targets(&mut state);
+        None
     }
 
     // ---- capture, driven by `CaptureField` -------------------------------
 
     /// The field has the keyboard: the live combo is unregistered so that its own
-    /// keys can reach the field at all.
+    /// keys can reach the field at all. The accent colour the field puts on itself
+    /// is the whole announcement - with no status line there is nothing else to say
+    /// it in, and the caption under the field has said what a click means since
+    /// before this did.
     fn capture_began(&self) {
-        let mut state = self.ivars().state.borrow_mut();
-        state.hotkeys.suspend();
-        self.say(
-            &mut state,
-            "press the combo, or Esc to keep the current one",
-        );
+        self.ivars().state.borrow_mut().hotkeys.suspend();
     }
 
     /// The field has let go of the keyboard, by any route.
     fn capture_ended(&self) {
-        let mut state = self.ivars().state.borrow_mut();
-        if let Err(e) = state.hotkeys.resume() {
-            let text = e.to_string();
-            self.say(&mut state, text);
-        }
+        let problem = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.hotkeys.resume().err().map(|e| e.to_string())
+        };
+        self.report(problem);
     }
 
     /// Esc: forget the captured combo and show the one that is saved.
@@ -1504,26 +1511,25 @@ impl App {
     }
 
     /// A usable combo: the config's own syntax goes into `capture`, the short form
-    /// into the field, because what is shown is not what gets saved.
+    /// into the field, because what is shown is not what gets saved. The field
+    /// showing the new combo is the confirmation; Save is what makes it live.
     fn capture_recorded(&self, combo: KeyCombo) {
         let mut state = self.ivars().state.borrow_mut();
-        let shown = combo.display();
         state.capture = Some(combo);
         self.fill_hotkey(&mut state);
-        self.say(&mut state, format!("{shown} - press Save to apply"));
     }
 
+    /// A named key with nothing held with it is a key every window on the desktop
+    /// would have to give up, so it is refused - and a field that refuses without a
+    /// word looks dead, which is the one thing a capture field may not look like.
     fn capture_needs_modifier(&self) {
-        let mut state = self.ivars().state.borrow_mut();
-        self.say(&mut state, "add Control, Option, Shift or Command to it");
+        self.alert("add Control, Option, Shift or Command to it");
     }
 
+    /// The numpad, the media keys and the IME keys never become a combo. Same
+    /// reason as above for saying it out loud.
     fn capture_unknown_key(&self) {
-        let mut state = self.ivars().state.borrow_mut();
-        self.say(
-            &mut state,
-            "that key has no name in a combo: use a letter, a digit, F1-F24 or an arrow",
-        );
+        self.alert("that key has no name in a combo: use a letter, a digit, F1-F24 or an arrow");
     }
 
     /// Run `work` on its own thread and leave the result in the queue the drain
@@ -1602,41 +1608,6 @@ fn secondary_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
     label.setTextColor(Some(&NSColor::secondaryLabelColor()));
     label.setFont(Some(&NSFont::systemFontOfSize(SMALL_FONT)));
     label.setTranslatesAutoresizingMaskIntoConstraints(false);
-    label
-}
-
-/// The status line: wrapped text at `width`, in the secondary colour, in a block
-/// three lines tall. Config parse errors are whole serde sentences and the user has
-/// to be able to read the key it names, so the room is reserved rather than fitted -
-/// the same three lines the Windows dialog gives it, and the reason the window can
-/// stay one size. Longer messages are clipped by the cell, as they are on
-/// Windows.
-fn wrapped_label(mtm: MainThreadMarker, width: f64) -> Retained<NSTextField> {
-    let label = NSTextField::labelWithString(&ns_str(""), mtm);
-    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    label.setFont(Some(&NSFont::systemFontOfSize(SMALL_FONT)));
-    // The field's default line break mode truncates the tail of the first line,
-    // and `setMaximumNumberOfLines` alone does not change that: wrapping words is
-    // this mode plus a line count of zero. Without it a save failure like
-    // "could not write /Users/.../config.json" is cut off mid-path - the one
-    // message the user has to be able to read.
-    label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-    // Zero lines means "as many as it takes", and it is what turns the cell's line
-    // breaking from truncating to wrapping.
-    label.setMaximumNumberOfLines(0);
-    // The width to wrap at: without it the field's own width is the whole string on
-    // one line, and the window would be as wide as a serde message.
-    label.setPreferredMaxLayoutWidth(width);
-    label.setTranslatesAutoresizingMaskIntoConstraints(false);
-    label.addConstraint(&label.widthAnchor().constraintEqualToConstant(width));
-    // Exactly, not at least: the window cannot resize, so a block that wanted to
-    // grow would have to take the space from the controls above it. A message that
-    // needs a fourth line is clipped by the cell instead, which is what the Windows
-    // status static does with the same three lines. At the default required
-    // priority this constraint outranks the field's vertical content hugging and
-    // compression resistance, so the stack gives the block its three lines and the
-    // wrapped text is never squeezed below them.
-    label.addConstraint(&label.heightAnchor().constraintEqualToConstant(STATUS_BLOCK));
     label
 }
 
@@ -1894,7 +1865,11 @@ fn launchctl(operation: &str, target: &str) -> Result<()> {
     ))
 }
 
-/// The LaunchAgent's XML, pointed at the binary that is running now.
+/// The LaunchAgent's XML, pointed at the binary that is running now, with `--tray`
+/// after it: a job launchd starts at every login must come up in the menu bar, not
+/// as a window on top of whatever the user was doing. The same binary with no
+/// argument opens the window, which is what double-clicking it means, so the flag is
+/// the only difference between the two ways in.
 ///
 /// Built as a string rather than through `SMAppService`, because that API needs
 /// macOS 13 and this binary supports macOS 12; and rather than through a plist
@@ -1914,6 +1889,7 @@ fn agent_plist(program: &Path) -> String {
 	<key>ProgramArguments</key>
 	<array>
 		<string>{program}</string>
+		<string>--tray</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -1936,9 +1912,14 @@ fn xml_escape(text: &str) -> String {
 
 // ---- process entry -------------------------------------------------------
 
-/// The window, the menu bar item and the run loop. Returns when the user quits
-/// from the menu, or straight away if another monswitch is already running.
-pub fn run() -> Result<()> {
+/// The window, the menu bar item and the run loop. Returns when the user quits -
+/// the window's close button after asking, or the menu without asking - or straight
+/// away if another MonSwitch is already running.
+///
+/// `start_hidden` is what the LaunchAgent passes (`--tray`): a job that runs at
+/// every login has no business covering the screen. A binary launched from Finder or
+/// the shell opens the window, because that is what opening an app means.
+pub fn run(start_hidden: bool) -> Result<()> {
     // AppKit is main-thread only, and the thread `main` starts on is that thread.
     // Any other answer is a bug in how this was called.
     let mtm = MainThreadMarker::new()
@@ -1960,16 +1941,18 @@ pub fn run() -> Result<()> {
     }
 
     // No manager means no hotkey ever, which is no app at all: this is the one
-    // startup failure that cannot be reported in a status line, because there
-    // would be nothing left to show it in.
+    // startup failure that cannot be reported in the window, because there would be
+    // nothing left to show it in.
     let mut hotkeys = match hotkey::HotkeyController::new() {
         Ok(controller) => controller,
         Err(e) => {
             return startup_error(mtm, &format!("could not take over the hotkey keys: {e:#}"));
         }
     };
-    let (cfg, mut status, mut show) = match config::load_status() {
-        LoadStatus::Ok(cfg) => (cfg, String::new(), false),
+    // Why the hotkey does not work yet, in the words an alert says out loud. Empty
+    // means the app came up healthy.
+    let (cfg, mut problem) = match config::load_status() {
+        LoadStatus::Ok(cfg) => (cfg, String::new()),
         // Neither of these has a usable combo, so the hotkey is left unregistered
         // rather than failing startup: the window is the fix.
         LoadStatus::Missing(path) => (
@@ -1978,57 +1961,50 @@ pub fn run() -> Result<()> {
                 "no config at {} yet - pick an input and press Save",
                 path.display()
             ),
-            true,
         ),
         // The serde message already names the key that broke.
-        LoadStatus::Invalid(path, msg) => (
-            Config::default(),
-            format!("{}: {msg}", path.display()),
-            true,
-        ),
+        LoadStatus::Invalid(path, msg) => (Config::default(), format!("{}: {msg}", path.display())),
     };
     // The template ships `target_input = 0x00`, which the CLI refuses to switch
     // with. Grabbing a global hotkey for a config that cannot do anything is worse
     // than showing the window and saying why.
-    if status.is_empty() && cfg.target_input == 0 {
-        status = "target_input is 0: pick the input the other machine uses".to_string();
-        show = true;
+    if problem.is_empty() && cfg.target_input == 0 {
+        problem = "target_input is 0: pick the input the other machine uses".to_string();
     }
     // Registering is for a config that parsed and has a target; anything else has
     // nothing for the key to do.
-    if status.is_empty()
+    if problem.is_empty()
         && let Err(e) = hotkeys.apply(&cfg.hotkey)
     {
-        status = e.to_string();
-        show = true;
+        problem = e.to_string();
     }
     let saved_cfg = cfg.clone();
     // Unconditional, and after the registration so the line says what the app
-    // actually came up as: an empty status is a healthy start, anything else is the
+    // actually came up as: an empty problem is a healthy start, anything else is the
     // reason the key does nothing, and `apply` has already logged the combo it took
     // or the one it refused. A start whose failure never reached the window has this
     // line as its only record.
-    log(&format!("starting: {status}"));
+    log(&format!("starting: {problem}"));
 
     let state = State {
         hotkeys,
         cfg,
         saved_cfg,
-        status,
-        reads: Vec::new(),
-        reading: false,
         displays: Vec::new(),
         targets: ddc::Targets::default(),
         capture: None,
         jobs: Arc::new(Mutex::new(Vec::new())),
     };
-    let delegate = App::new(mtm, state, show);
+    // A plain launch shows the window; a login start does not, unless there is a
+    // reason the user has to act on.
+    let delegate = App::new(mtm, state, !start_hidden || !problem.is_empty(), problem);
     // `setDelegate` is a weak reference, so this local is what keeps the window,
     // the menu bar item and the hotkey alive: `run` does not return until the loop
     // ends, and the ivars go with it.
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     app.run();
-    // Only the menu's Quit gets here, through `terminate:`.
+    // Only the menu's Quit and the close button's confirmation get here, both
+    // through `terminate:`.
     Ok(())
 }
 
@@ -2039,7 +2015,7 @@ fn single_instance() -> bool {
     let dir = config::config_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         // A config directory that cannot be made is a real problem, but it is one
-        // the status line reports when Save fails, not a reason to refuse to run.
+        // Save reports when it fails to write there, not a reason to refuse to run.
         log(&format!("could not create {}: {e}", dir.display()));
         return true;
     }
@@ -2114,20 +2090,28 @@ fn startup_error(mtm: MainThreadMarker, text: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The LaunchAgent is hand-built XML, so the two things that can go wrong with
-    /// it are checked here: that it says the job the README documents, and that a
-    /// path with an ampersand in it does not produce a plist launchd cannot read.
-    /// Only a Mac runs this test - the module is compiled for macOS only - but every
-    /// host compiles it.
+    /// The LaunchAgent is hand-built XML, so the three things that can go wrong
+    /// with it are checked here: that it says the job the README documents, that it
+    /// starts the binary hidden (`--tray`, so a login puts no window on the screen),
+    /// and that a path with an ampersand in it does not produce a plist launchd
+    /// cannot read. Only a Mac runs this test - the module is compiled for macOS
+    /// only - but every host compiles it.
     #[test]
     fn agent_plist_is_the_documented_job_and_escapes_the_path() {
         let xml = agent_plist(Path::new(
-            "/Users/Kim & Sons/Monswitch.app/Contents/MacOS/monswitch",
+            "/Users/Kim & Sons/MonSwitch.app/Contents/MacOS/monswitch",
         ));
         assert!(xml.contains(&format!("<string>{AGENT_LABEL}</string>")));
         assert!(xml.contains(
-            "<string>/Users/Kim &amp; Sons/Monswitch.app/Contents/MacOS/monswitch</string>"
+            "<string>/Users/Kim &amp; Sons/MonSwitch.app/Contents/MacOS/monswitch</string>"
         ));
+        // The executable and its argument are two entries of one array, in that
+        // order: launchd runs `argv[0] argv[1]`, so a flag glued to the path would
+        // name a file that does not exist.
+        assert!(
+            xml.contains("monswitch</string>\n\t\t<string>--tray</string>\n\t</array>"),
+            "the agent has to start the binary with --tray"
+        );
         assert!(xml.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(xml.contains("<key>KeepAlive</key>\n\t<true/>"));
         // Balanced, because `plutil -lint` is the only other thing that would say

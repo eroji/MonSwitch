@@ -1,7 +1,8 @@
-# monswitch
+# MonSwitch
 
 One global hotkey that switches the monitor to the other computer, sent over DDC/CI.
-The same code builds on Windows and macOS (Apple Silicon).
+The same code builds on Windows and macOS (Apple Silicon). The app is MonSwitch; the
+binary inside it is still called `monswitch`.
 
 Each machine's config holds the input value of the *other* machine, so pressing the
 hotkey always means "switch to the other computer". Because the keyboard is plugged into
@@ -16,23 +17,25 @@ cargo build --release
 ```
 
 The binary ends up at `target/release/monswitch` (or `monswitch.exe` on Windows).
-CI builds wrap it in `Monswitch.app` (that is where macOS takes the icon from); a local `cargo build` gives you just the binary.
+CI builds wrap it in `MonSwitch.app` (that is where macOS takes the icon from); a local `cargo build` gives you just the binary.
 
 Prebuilt macOS (Apple Silicon) binaries come from the `build:macos` job in the
 GitLab pipeline: push a `v*` tag, or run a pipeline from the web UI, then
-download the `Monswitch.app` artifact from the pipeline page. The Windows
+download the `MonSwitch.app` artifact from the pipeline page. The Windows
 `monswitch.exe` is cross-compiled by the `build:windows` job on the shared
 Docker runner (mingw-w64, no Windows machine involved).
 
 A bundle downloaded from CI is quarantined by Gatekeeper; clear the flag before
-first launch with `xattr -dr com.apple.quarantine /Applications/Monswitch.app`
+first launch with `xattr -dr com.apple.quarantine /Applications/MonSwitch.app`
 (or right-click → Open).
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `monswitch` | Opens the tray app; press the hotkey to switch |
+| `monswitch` | Runs the tray app and opens its window; press the hotkey to switch |
+| `monswitch --tray` | Runs it hidden in the tray — what start-at-login uses |
+| `monswitch run` | Same as `--tray`, spelled the way it always was |
 | `monswitch list` | Lists the monitors it can see and the current Input Select (VCP 0x60) value |
 | `monswitch set 0x0F` | Switches the input right away (good for testing values) |
 | `monswitch switch` | Does exactly what the hotkey does, once |
@@ -47,15 +50,22 @@ Logs are written to `monswitch.log` in the same folder.
 
 ## Settings
 
-`monswitch` starts in the tray (Windows) or the menu bar (macOS) and stays there, so the
-hotkey keeps working with no window open. The tray menu has **Settings…**, **Switch now**
-and **Quit**; closing the window only hides it. Launching it a second time raises the
-window of the copy that is already running instead of competing for the hotkey.
+Started with no argument, `monswitch` opens its window; `--tray` starts it in the tray
+(Windows) or the menu bar (macOS) with nothing on screen, which is what the login entry
+uses. Either way the item stays there for the whole run, so the hotkey keeps working with
+no window open. Its menu has **Settings…**, **Switch now** and **Quit**. **Esc** puts the
+window away, and on Windows so does the minimise button — which explains itself once with
+a tray notification. The **X** asks *Quit MonSwitch?* and then ends the app; **Quit** in
+that menu ends it without asking. Launching a second time raises the window of the copy
+that is already running instead of competing for the hotkey.
 
-The window is the whole configuration; the config file is just where it is stored.
+The window is the whole configuration; the config file is just where it is stored. It has
+no status text: while a monitor is being read, the control that waits for it says
+`reading…` in place of its list and `could not read` when the read fails, and everything
+else that can go wrong is a dialog.
 
-- **Monitor** — only shown when more than one DDC-capable display is present. Picking one
-  stores a short unique part of its model name.
+- **Monitor** — the panels that answer DDC/CI. Picking one stores a short unique part of
+  its model name.
 - **Current input** — read live from VCP 0x60. It is information, not a setting.
 - **Target input** — the inputs the monitor says it has, as plain VCP numbers (`15`, `17`,
   `18`, `26`). If the monitor does not publish that list, or the read is truncated, the field
@@ -70,7 +80,7 @@ The window is the whole configuration; the config file is just where it is store
   parses.
 
 Startup problems — a missing or unparseable config, target input `0`, a hotkey another app
-owns — open the window with the reason in the status line instead of exiting silently.
+owns — open the window and name the reason in a dialog instead of exiting silently.
 
 ## Config
 
@@ -98,35 +108,58 @@ what SmartScreen reacts to. Allow it once, or sign the binary.
 
 Tick **Start with Windows** / **Start at login** in the window and Save. That is the whole
 setup: on Windows it writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\monswitch`
-with the quoted path of the running exe, on macOS it writes and enables
-`~/Library/LaunchAgents/io.dotslash.monswitch.plist`. Untick and Save to remove it.
+with the quoted path of the running exe and `--tray` after it, on macOS it writes and
+enables `~/Library/LaunchAgents/io.dotslash.monswitch.plist`, whose `ProgramArguments` are
+the binary and `--tray`. Untick and Save to remove either. The flag is why a login does not
+put a window in front of you; double-clicking the app still opens one.
 
 Both of those point at **where the executable is at the time you tick the box**, so keep it
 somewhere permanent first (`%LOCALAPPDATA%\Programs\monswitch\` on Windows,
-`/Applications/Monswitch.app` on macOS). Move the file afterwards and the entry points at
+`/Applications/MonSwitch.app` on macOS). Move the file afterwards and the entry points at
 nothing; retick it from the new location.
 
-Minimising the window (or closing it) leaves the app in the tray / menu bar. **Quit** in
-that menu is the only thing that stops it.
+An entry written by an older build has no `--tray`, so the box reads unticked and the next
+Save replaces it with one that does.
 
 ## Manual checklist
 
 Run this on each machine after installing a build; nothing in CI can click a control.
 
-1. Start it with no config: the window opens, says there is no config, and Save refuses
+1. Start it with no config: the window opens, a dialog says there is none, and Save refuses
    until a target input is picked.
 2. Pick the other machine's input, press a hotkey, Save. The hotkey works immediately and
    after a relaunch.
-3. Close the window: the tray/menu-bar item stays, the hotkey still works. **Quit** exits.
-4. Launch it again while running: the existing window comes up, no second tray icon, no
+3. Press **Esc**: the window goes away, the tray/menu-bar item stays and the hotkey still
+   works. Minimise (Windows) does the same and puts up one tray notification, not one per
+   minimise.
+4. Press the **X**: it asks *Quit MonSwitch?*; Yes exits and the item goes with it. Then
+   start it again and check **Quit** in that menu needs no asking.
+5. Launch it again while running: the existing window comes up, no second tray icon, no
    "hotkey taken" error.
-5. Unplug the monitor or let it sleep, press the hotkey: the status line says the write
-   failed, the app keeps running, and the hotkey works when the monitor is back.
-6. Put a different app on the hotkey you want: Save reports it and the previous combo keeps
-   working.
-7. Break the config by hand (`bogus = 1`), restart: the window names the key, Reset rewrites
-   the template, Save works again.
-8. Focus the hotkey field and press the live combo: the monitor must not switch; Esc puts
-   the old combo back.
+6. Unplug the monitor or let it sleep, press the hotkey: `monswitch.log` says the write
+   failed and the app keeps running. Then use **Switch now** with the window shut: a dialog
+   says the same thing, and the hotkey works again when the monitor is back. While the
+   window is open, the Monitor and Target input controls say `reading…` and then
+   `could not read` on a desk that will not answer.
+7. Put a different app on the hotkey you want: Save reports it in a dialog and the previous
+   combo keeps working.
+8. Break the config by hand (`bogus = 1`), restart: the window opens with a dialog that
+   names the key, Reset rewrites the template, Save works again.
+9. Focus the hotkey field and press the live combo: the monitor must not switch; Esc puts
+   the old combo back. Pressing a plain letter says it needs a modifier.
+10. Tick the login box, Save, sign out and back in: nothing appears on screen, the item is
+    in the tray / menu bar and the hotkey works.
 
 ## Platform behaviour you should know
+
+- **Windows**: the window is a modeless dialog owned by the tray icon. Esc and minimise
+  hide it, the **X** asks and then destroys it, which is also what removes the icon and
+  ends the message loop. A failed **Switch now** is a dialog even when the window is shut,
+  because it is an answer to something you asked for; a read that failed is not, because
+  the control it could not fill already says so.
+- **macOS**: same window, same wording, one menu bar item instead of a tray icon, and no
+  minimise button to hide behind — the red button is the question and the answer. Nothing
+  is ever re-read on the main thread, so a sleeping monitor cannot freeze the window; the
+  control just keeps saying `reading…` until the panel answers or the job comes back empty.
+- The autostart entry on both platforms runs the same binary you are using, with `--tray`.
+  Move or rename the binary and retick the box; there is no installer to fix it for you.
