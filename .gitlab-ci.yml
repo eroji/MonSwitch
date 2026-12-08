@@ -139,6 +139,8 @@ build:windows:
     - apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 >/dev/null
     - rustup target add x86_64-pc-windows-gnu
     - cargo build --release --locked --target x86_64-pc-windows-gnu
-    - file target/x86_64-pc-windows-gnu/release/monswitch.exe
+    # rust:slim has no `file`; the build above is the real check, this just
+    # catches an empty or missing artifact before it gets uploaded.
+    - test -s target/x86_64-pc-windows-gnu/release/monswitch.exe
     - mkdir -p dist
     - cp target/x86_64-pc-windows-gnu/release/monswitch.exe dist/
