@@ -26,18 +26,25 @@ use anyhow::{Result, anyhow};
 use monswitch::config::{self, Config, LoadStatus};
 use monswitch::keycombo::KeyCombo;
 use monswitch::vesa;
+use std::ffi::c_void;
 use std::mem;
 use std::os::raw::c_int;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, FALSE, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
-    WPARAM,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
+    ERROR_SUCCESS, FALSE, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE,
+    WIN32_ERROR, WPARAM,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RegSetValueExW,
+};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::{
-    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    BST_CHECKED, BST_UNCHECKED, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24,
@@ -51,18 +58,18 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE,
-    CreateDialogParamW, CreatePopupMenu, DLGC_WANTALLKEYS, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetDlgItem, GetDlgItemTextW, GetMessageW,
-    GetParent, GetWindowLongPtrW, HMENU, IDCANCEL, IDYES, IsDialogMessageW, IsIconic, LoadIconW,
-    MB_ICONERROR, MB_ICONQUESTION, MB_YESNO, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendDlgItemMessageW, SendMessageW, SetDlgItemTextW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS,
-    TrackPopupMenu, TranslateMessage, WINDOW_LONG_PTR_INDEX, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NEXTDLGCTL, WM_NULL, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SYSKEYDOWN,
+    AppendMenuW, BM_GETCHECK, BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
+    CB_SETCURSEL, CBN_SELCHANGE, CreateDialogParamW, CreatePopupMenu, DLGC_WANTALLKEYS,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetDlgItem,
+    GetDlgItemTextW, GetMessageW, GetParent, GetWindowLongPtrW, HMENU, IDCANCEL, IDYES,
+    IsDialogMessageW, IsIconic, LoadIconW, MB_ICONERROR, MB_ICONQUESTION, MB_YESNO, MF_SEPARATOR,
+    MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, SC_MINIMIZE, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, TranslateMessage,
+    WINDOW_LONG_PTR_INDEX, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+    WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_NCDESTROY,
+    WM_NEXTDLGCTL, WM_NULL, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCOMMAND, WM_SYSKEYDOWN,
 };
 use windows_sys::core::{PCWSTR, PWSTR};
 
@@ -82,6 +89,23 @@ const IDC_SAVE: c_int = 1007;
 const IDC_RESET: c_int = 1008;
 const IDC_CLOSE: c_int = 1009;
 const IDC_STATUS: c_int = 1010;
+const IDC_AUTOSTART: c_int = 1011;
+
+/// The login-time autostart location: the key the Run dialog, Task Manager's
+/// Startup tab and every other launcher write, under `HKCU` so no elevation is
+/// needed and the entry belongs to whoever is logged in.
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// The value name within it. One per program, so this is monswitch's slot; a
+/// second copy of the app writing a different path would land here too, which is
+/// why the checkbox compares the whole command rather than just its presence.
+const RUN_VALUE: &str = "monswitch";
+/// What the Run-key handles are opened for: `KEY_SET_VALUE`, to write or delete the
+/// value, and `KEY_WOW64_64KEY` because this is a 64-bit binary and the Run key has
+/// one view per word size. Without the flag a 32-bit build would write the WOW64
+/// view and the entry would be invisible to Task Manager, Settings and `regedit`,
+/// which all read the 64-bit one; on 32-bit Windows, where there is only one view,
+/// the flag is ignored. It is what every other writer of that key passes.
+const RUN_ACCESS: u32 = KEY_SET_VALUE | KEY_WOW64_64KEY;
 
 /// The tray icon's callback; its `lParam` carries the mouse message.
 const WM_TRAY: u32 = WM_APP + 1;
@@ -200,6 +224,9 @@ impl App {
         );
         self.fill_advanced(dialog);
         self.fill_hotkey(dialog);
+        // What the OS says, not what the config says: the box reflects
+        // `HKCU\...\Run`, and Save is what changes it.
+        fill_autostart(dialog);
         // The config's own target goes up first: until the read answers the field
         // shows what is on disk rather than nothing, and a monitor that never
         // answers leaves a usable dialog behind. The monitor combo is left empty
@@ -540,7 +567,10 @@ unsafe extern "system" fn dialog_proc(
             show_settings(dialog);
             // Reading again on show is the difference between a dialog that
             // reflects the desk and one that remembers it: the usual reason to
-            // open it is that something was just plugged in or switched.
+            // open it is that something was just plugged in or switched. The login
+            // entry is deliberately not re-read here: it is read once at
+            // `WM_INITDIALOG`, and an unticked-but-unsaved box then survives a
+            // hide/show like an unsaved edit does.
             if let Some(app) = app_mut(dialog) {
                 read_monitors(dialog, app);
                 read_targets(dialog, app);
@@ -575,6 +605,18 @@ unsafe extern "system" fn dialog_proc(
             // its own default handling for the message after our resize: nothing is
             // swallowed, and a second resize to the same rectangle is a no-op.
             0
+        }
+        // Minimise goes to the tray, not to the taskbar. The style has
+        // `WS_MINIMIZEBOX`, so the caption draws the button, but this window is a
+        // drawer on a tray icon: a taskbar button for a window that is meant to be
+        // closed most of the time is the clutter the user asked us not to have.
+        // Only `SC_MINIMIZE` is taken - the mask drops the low four bits, which
+        // carry the click's coordinates for some system commands - and everything
+        // else, `SC_CLOSE` included, still goes to the dialog manager's default
+        // handling.
+        WM_SYSCOMMAND if (wparam as u32) & 0xFFF0 == SC_MINIMIZE => {
+            hide(dialog);
+            TRUE as LRESULT
         }
         // Hiding, not closing: the hotkey has to keep working, which is the whole
         // reason this app has a tray icon.
@@ -731,11 +773,22 @@ unsafe fn save(dialog: HWND, app: &mut App) {
             app.cfg = next;
             app.capture = None;
             app.fill_hotkey(dialog);
-            app.say(
-                dialog,
-                format!("{shown} switches to {}", vesa::describe(target)),
-            );
+            // The login item follows the config onto disk - Save is the only
+            // thing in this window that writes to the OS - and a failure there is
+            // said and not fatal: the file is written and the hotkey is live, so
+            // the save did happen. The registry write itself is a microsecond
+            // system call, so unlike a DDC read it needs no job thread.
             log(&format!("saved: {shown} -> {}", vesa::describe(target)));
+            match set_autostart(autostart_checked(dialog)) {
+                Ok(()) => app.say(
+                    dialog,
+                    format!("{shown} switches to {}", vesa::describe(target)),
+                ),
+                Err(e) => {
+                    log(&format!("autostart failed: {e:#}"));
+                    app.say(dialog, format!("saved, but autostart did not: {e:#}"));
+                }
+            }
         }
         Err(e) => {
             // `apply` has already put the previous combo back on the wire; the
@@ -806,6 +859,218 @@ unsafe fn reset(dialog: HWND, app: &mut App) {
     log("reset the config to the template");
     // The template names a monitor, so the input list has to be read again.
     read_targets(dialog, app);
+}
+
+// ---- start with the OS ---------------------------------------------------
+
+/// Is the box ticked right now? Read at Save, not tracked in `App`: the control
+/// is the state, and the only thing that consumes it is the save that follows.
+unsafe fn autostart_checked(dialog: HWND) -> bool {
+    SendDlgItemMessageW(dialog, IDC_AUTOSTART, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT
+}
+
+/// Put the box in the state the registry is in. The checkbox reports what
+/// `HKCU\..\Run` holds rather than what the last session left behind, so an entry
+/// written by another copy of monswitch, or by an earlier build of this one, shows
+/// up as ticked instead of being silently rewritten on the next Save. (The
+/// `shell:startup` shortcut the README used to recommend is a different mechanism
+/// and reads as unchecked: the box reflects the key Save writes.)
+unsafe fn fill_autostart(dialog: HWND) {
+    let state = if autostart_enabled() {
+        BST_CHECKED
+    } else {
+        BST_UNCHECKED
+    };
+    SendDlgItemMessageW(dialog, IDC_AUTOSTART, BM_SETCHECK, state as WPARAM, 0);
+}
+
+/// Does the Run entry name this executable? A value pointing at a different copy
+/// reads as unchecked, and the next Save replaces it with the binary that is
+/// actually running. A registry that cannot be read reads as unchecked too: the
+/// box may be wrong about a key nobody could open, but Save still reports the real
+/// reason when it tries to write, so nothing fails silently.
+fn autostart_enabled() -> bool {
+    let Ok(path) = exe_path() else {
+        return false;
+    };
+    match run_command() {
+        Ok(command) => command.as_deref() == Some(run_command_for(&path).as_str()),
+        Err(e) => {
+            log(&format!("could not read the Run key: {e:#}"));
+            false
+        }
+    }
+}
+
+/// Add or remove monswitch's entry in [`RUN_KEY`], in whichever direction the box
+/// says. Only Save calls it: everything else in this window writes on Save, so a
+/// tick the user takes back before pressing the button never reaches the registry.
+fn set_autostart(enable: bool) -> Result<()> {
+    let sub_key = wide(RUN_KEY);
+    let value_name = wide(RUN_VALUE);
+
+    if enable {
+        let path = exe_path()?;
+        let command = wide(&run_command_for(&path));
+        // `RegCreateKeyExW` rather than an open: a profile that has never run a
+        // launcher has no `Run` key at all, and this is the moment it needs one.
+        let mut key: HKEY = ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                0,
+                ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                RUN_ACCESS,
+                ptr::null(),
+                &mut key,
+                ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!("could not open HKCU\\{RUN_KEY}: {}", win32(status)));
+        }
+        // `REG_SZ`, in UTF-16 including the terminator, because that is what
+        // userinit runs at login: an `EXPAND_SZ` would be identical here (no `%`
+        // in a path we did not write) and would not be offered by `RRF_RT_REG_SZ`.
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                value_name.as_ptr(),
+                0,
+                REG_SZ,
+                command.as_ptr() as *const u8,
+                (command.len() * mem::size_of::<u16>()) as u32,
+            )
+        };
+        unsafe { RegCloseKey(key) };
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!(
+                "could not write HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
+                win32(status)
+            ));
+        }
+        return Ok(());
+    }
+
+    // Unchecking opens rather than creates: removing an entry that was never
+    // written must not leave an empty `Run` key behind as proof somebody clicked.
+    let mut key: HKEY = ptr::null_mut();
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_key.as_ptr(), 0, RUN_ACCESS, &mut key) };
+    if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        return Ok(()); // No key, so no entry: already what was asked for.
+    }
+    if status != ERROR_SUCCESS {
+        return Err(anyhow!("could not open HKCU\\{RUN_KEY}: {}", win32(status)));
+    }
+    let status = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
+    unsafe { RegCloseKey(key) };
+    // The same answer as above, one level down: "nothing to remove" is the state
+    // the box asks for, not a failure to put in the status line.
+    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+        return Err(anyhow!(
+            "could not remove HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
+            win32(status)
+        ));
+    }
+    Ok(())
+}
+
+/// The command the Run key holds for monswitch: the path in double quotes. That
+/// key is parsed as a command line, so an unquoted `C:\Users\Kim My\monswitch.exe`
+/// starts a program called `C:\Users\Kim` with an argument, and nothing appears to
+/// happen at login. Every launcher quotes it for that reason.
+fn run_command_for(path: &str) -> String {
+    format!("\"{path}\"")
+}
+
+/// This executable's own path, which is what the Run entry has to point at: no
+/// installer and no copy step, the entry names the binary that is running, so
+/// moving the file means ticking the box once more after the move.
+///
+/// `GetModuleFileNameW` reports a full buffer by returning its size, and on recent
+/// Windows may return a length larger than the buffer it was given, so the length
+/// is clamped to what was actually written and the buffer grows until it fits.
+fn exe_path() -> Result<String> {
+    // The handle the process was started from. `GetModuleFileNameW` also accepts a
+    // null handle for "the exe", and both mean the same thing here; the explicit
+    // one is what the API's own examples pass, so that is what this does.
+    let module = unsafe { GetModuleHandleW(ptr::null()) };
+    let mut units = 264usize;
+    loop {
+        let mut buf = vec![0u16; units];
+        let written =
+            unsafe { GetModuleFileNameW(module, buf.as_mut_ptr() as PWSTR, units as u32) };
+        if written == 0 {
+            return Err(anyhow!("could not find this executable: {}", unsafe {
+                win32(GetLastError())
+            }));
+        }
+        let len = (written as usize).min(units);
+        if written as usize >= units {
+            if units > 32_768 {
+                return Err(anyhow!("this executable's path is too long to run"));
+            }
+            units *= 2;
+            continue;
+        }
+        return Ok(String::from_utf16_lossy(&buf[..len]));
+    }
+}
+
+/// monswitch's Run value, or `None` when there is no entry to compare against.
+/// The buffer grows while the registry says it is too small: the command is a path
+/// the user chose, so no fixed size is safe.
+fn run_command() -> Result<Option<String>> {
+    let sub_key = wide(RUN_KEY);
+    let value_name = wide(RUN_VALUE);
+    let mut units = 264usize;
+    loop {
+        let mut buf = vec![0u16; units];
+        let mut bytes = (units * mem::size_of::<u16>()) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub_key.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut bytes,
+            )
+        };
+        if status == ERROR_MORE_DATA {
+            if units > 32_768 {
+                return Err(anyhow!("the Run entry is too long to read"));
+            }
+            units *= 2;
+            continue;
+        }
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(anyhow!(
+                "could not read HKCU\\{RUN_KEY}\\{RUN_VALUE}: {}",
+                win32(status)
+            ));
+        }
+        // `bytes` counts what was written including the stored terminator, so the
+        // text is everything before it; `trim_end_matches` drops it whatever the
+        // registry decided to report.
+        let len = ((bytes as usize) / mem::size_of::<u16>()).min(units);
+        let text = String::from_utf16_lossy(&buf[..len]);
+        return Ok(Some(text.trim_end_matches('\0').to_string()));
+    }
+}
+
+/// A `WIN32_ERROR` in a form the user can quote. The registry calls return these
+/// directly, and the status line is three lines tall, so the number beats a
+/// `FormatMessageW` call and a second sentence.
+fn win32(status: WIN32_ERROR) -> String {
+    format!("Windows error {status}")
 }
 
 /// Take everything the workers left behind and push it into the controls. The

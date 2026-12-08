@@ -27,6 +27,7 @@
 #define IDC_RESET      1008
 #define IDC_CLOSE      1009
 #define IDC_STATUS     1010
+#define IDC_AUTOSTART  1011
 
 IDI_APP ICON "icon.ico"
 
@@ -40,7 +41,10 @@ IDI_APP ICON "icon.ico"
 
 // DLU units: the font below decides what they mean in pixels, so the layout
 // survives a DPI or font change without touching a single coordinate.
-IDD_MAIN DIALOGEX 0, 0, 260, 210
+IDD_MAIN DIALOGEX 0, 0, 260, 218
+// The minimise button is kept only as a caption affordance: `WM_SYSCOMMAND` in
+// src/ui_win.rs answers SC_MINIMIZE by hiding the window, so it goes to the tray
+// like every other way out and never leaves a taskbar button behind.
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 CAPTION "monswitch"
 FONT 9, "Segoe UI", 400, 0, 0x0
@@ -77,9 +81,14 @@ BEGIN
     PUSHBUTTON      "Reset", IDC_RESET, 174, 141, 38, 15
     PUSHBUTTON      "Close", IDC_CLOSE, 215, 141, 38, 15
 
+    // OS state, not config: what the box shows is what HKCU\...\Run holds, and
+    // Save is what writes it (see `set_autostart` in src/ui_win.rs). It takes the
+    // class default styles, tab stop included, like the three buttons above it.
+    AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 7, 159, 120, 10
+
     // Wide enough for three wrapped lines: config parse errors are whole serde
     // sentences and the user has to be able to read the key it names.
-    LTEXT           "", IDC_STATUS, 7, 164, 246, 40
+    LTEXT           "", IDC_STATUS, 7, 172, 246, 40
 END
 
 VS_VERSION_INFO VERSIONINFO

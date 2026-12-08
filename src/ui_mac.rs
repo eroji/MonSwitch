@@ -30,10 +30,11 @@ use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox, NSBoxType,
-    NSButton, NSColor, NSComboBox, NSEvent, NSEventModifierFlags, NSFont, NSImage,
-    NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton, NSStackView, NSStatusBar, NSStatusItem,
-    NSTextField, NSTextFieldBezelStyle, NSUserInterfaceLayoutOrientation,
-    NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSButton, NSColor, NSComboBox, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
+    NSEventModifierFlags, NSFont, NSImage, NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton,
+    NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSTextFieldBezelStyle,
+    NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSDistributedNotificationCenter, NSEdgeInsets, NSNotification, NSObject,
@@ -42,6 +43,8 @@ use objc2_foundation::{
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_int;
 use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 /// The status line while the opening DDC reads are in flight. Jobs clear it only
@@ -59,6 +62,15 @@ const APP_TITLE: &str = "monswitch";
 /// running instance, in another process, to show its window. Reverse-DNS on
 /// purpose: this name is shared with every other app in the login session.
 const SHOW_NOTIFICATION: &str = "io.dotslash.monswitch.show-settings";
+
+/// The launchd job's label, which with `.plist` on the end is also the file that
+/// holds it under `~/Library/LaunchAgents`. Reverse-DNS on purpose: labels are
+/// shared with every agent in this login session, and this one is this app's. The
+/// directory and the two keys the agent sets are the ones the README's "Start at
+/// login" section documents, so the checkbox and a hand-written file describe the
+/// same job - the section should name this label and path once, so the two cannot
+/// drift.
+const AGENT_LABEL: &str = "io.dotslash.monswitch";
 
 /// Width of everything wide in the window: the monitor popup, the target combo,
 /// the capture field, the
@@ -185,6 +197,9 @@ struct Ivars {
     capture: OnceCell<Retained<CaptureField>>,
     delay: OnceCell<Retained<NSTextField>>,
     pre_writes: OnceCell<Retained<NSTextField>>,
+    /// Tick means "this binary has a LaunchAgent", which Save is what makes true.
+    /// The Windows dialog's control of the same job is `IDC_AUTOSTART`, 1011.
+    autostart: OnceCell<Retained<NSButton>>,
     status: OnceCell<Retained<NSTextField>>,
     /// Set when the config or the hotkey needs the user: the window shows itself
     /// instead of sitting invisible on a broken setup.
@@ -706,6 +721,7 @@ impl App {
             capture: OnceCell::new(),
             delay: OnceCell::new(),
             pre_writes: OnceCell::new(),
+            autostart: OnceCell::new(),
             status: OnceCell::new(),
             show_at_launch: Cell::new(show_at_launch),
         });
@@ -757,6 +773,27 @@ impl App {
         let switch_hint = secondary_label(mtm, "Switch now is in the menu bar icon\u{2019}s menu.");
         fixed_width(&switch_hint, CONTENT_WIDTH);
 
+        // The login item: the same job the Windows dialog drives through the
+        // registry, here through a LaunchAgent. No target and no action, because
+        // nothing in this window writes on a click - the tick is read at Save, on
+        // both platforms.
+        //
+        // SAFETY: no target and no action are passed, so both pointer preconditions
+        // are vacuous, and `checkboxWithTitle:target:action:` is the documented way
+        // to build this control.
+        let autostart = unsafe {
+            NSButton::checkboxWithTitle_target_action(&ns_str("Start at login"), None, None, mtm)
+        };
+        // The box reports what the OS has rather than what this process did last:
+        // an agent installed by hand from the README, or by an earlier build, shows
+        // up ticked instead of being silently rewritten on the next Save.
+        autostart.setState(if agent_installed() {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        autostart.setTranslatesAutoresizingMaskIntoConstraints(false);
+
         let stack = NSStackView::new(mtm);
         stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
         stack.setSpacing(ROW_SPACING);
@@ -779,12 +816,17 @@ impl App {
         stack.addArrangedSubview(&advanced);
         stack.addArrangedSubview(&switch_hint);
         stack.addArrangedSubview(&buttons);
+        stack.addArrangedSubview(&autostart);
         stack.addArrangedSubview(&status);
 
         // SAFETY: `initWithContentRect:` is the window's designated initialiser,
         // the rect is a placeholder until `fittingSize` decides the real one, and
         // leaving `Resizable` out of the mask is what stops the content being
-        // dragged to a size this layout was not built for.
+        // dragged to a size this layout was not built for. `Miniaturizable` is out
+        // too, so there is no minimise button to send this drawer to the Dock: if
+        // it is ever added, the window must `orderOut:` on miniaturisation the way
+        // `windowShouldClose:` hides on close, or the app grows a Dock tile the
+        // user never asked for.
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
@@ -844,6 +886,7 @@ impl App {
         let _ = ivars.capture.set(capture);
         let _ = ivars.delay.set(delay);
         let _ = ivars.pre_writes.set(pre_writes);
+        let _ = ivars.autostart.set(autostart);
         let _ = ivars.status.set(status);
 
         // Every hundred milliseconds for the life of the process: the queue is
@@ -928,6 +971,16 @@ impl App {
         if let Some(label) = self.ivars().status.get() {
             label.setStringValue(&NSString::from_str(&state.status));
         }
+    }
+
+    /// Is the "Start at login" box ticked? Read at Save and never copied into
+    /// `State`: the control is the state, so a tick taken back before the button is
+    /// pressed never reaches launchd.
+    fn autostart_checked(&self) -> bool {
+        self.ivars()
+            .autostart
+            .get()
+            .is_some_and(|button| button.state() == NSControlStateValueOn)
     }
 
     /// Bring the window up and take the foreground so the capture field can be
@@ -1253,11 +1306,21 @@ impl App {
                 state.cfg = next;
                 state.capture = None;
                 self.fill_hotkey(&mut state);
-                self.say(
-                    &mut state,
-                    format!("{shown} switches to {}", vesa::describe(target)),
-                );
+                // The login item follows the config onto disk - Save is the only
+                // thing in this window that writes to the OS - and a failure there
+                // is said and not fatal: the file is written and the hotkey is
+                // live, so the save did happen.
                 log(&format!("saved: {shown} -> {}", vesa::describe(target)));
+                match set_autostart(self.autostart_checked()) {
+                    Ok(()) => self.say(
+                        &mut state,
+                        format!("{shown} switches to {}", vesa::describe(target)),
+                    ),
+                    Err(e) => {
+                        log(&format!("autostart failed: {e:#}"));
+                        self.say(&mut state, format!("saved, but autostart did not: {e:#}"));
+                    }
+                }
             }
             Err(e) => {
                 // `apply` has already put the previous combo back on the wire; the
@@ -1677,6 +1740,167 @@ fn matches_pattern(pattern: &str, entry: &ddc::DisplayEntry) -> bool {
         || entry.label.to_lowercase().contains(&pattern.to_lowercase())
 }
 
+// ---- start with the OS ---------------------------------------------------
+
+/// Where the LaunchAgent lives when the box is ticked:
+/// `~/Library/LaunchAgents/io.dotslash.monswitch.plist`, in the directory the
+/// README's "Start at login" section names. One path for the checkbox and for a
+/// hand-written file, so the two cannot disagree about what is installed.
+///
+/// `home_dir` rather than `config_dir`: launchd reads the real home directory, and
+/// `config_dir` on macOS is `~/Library/Application Support`, which launchd never
+/// looks at.
+fn agent_path() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    Some(
+        home.join("Library")
+            .join("LaunchAgents")
+            .join(format!("{AGENT_LABEL}.plist")),
+    )
+}
+
+/// Is an agent installed? The file is the state the box shows: whether launchd has
+/// it loaded right now is not something a tick can change, and a file written since
+/// the last login is loaded by the next one, which is what the label promises.
+fn agent_installed() -> bool {
+    agent_path().is_some_and(|path| path.exists())
+}
+
+/// Does launchd hold the job right now? Only asked when a plist is actually on
+/// disk, because nothing without a file can be loaded and the question costs a
+/// process spawn. It is what keeps a plain re-Save honest: `load` answers a job
+/// that is already loaded, and `unload` one that is not, with a non-zero exit and a
+/// localised sentence, so deciding from the same fact launchd uses - before calling
+/// it - is what stops both of those reaching the status line as a failure.
+fn agent_loaded() -> bool {
+    Command::new("launchctl")
+        .arg("list")
+        .arg(AGENT_LABEL)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Make the OS match the tick: write the agent and hand it to launchd, or take it
+/// back out. Save calls it and nothing else does.
+///
+/// The entry names the binary that is running, so there is no installer, no
+/// self-copy and no relaunch - which makes where the file lives part of the
+/// setting, and is the thing the README has to tell the user to get right: keep the
+/// binary somewhere permanent, because moving it means ticking the box off and on
+/// again afterwards.
+fn set_autostart(enable: bool) -> Result<()> {
+    let Some(path) = agent_path() else {
+        return Err(anyhow!("could not find your home directory"));
+    };
+
+    if enable {
+        let program =
+            std::env::current_exe().map_err(|e| anyhow!("could not find this executable: {e}"))?;
+        // Whether a file was there decides whether launchd can be holding the job
+        // at all, so it is asked first: this is the branch every Save takes once
+        // the box has been ticked once, and `load` on a loaded job is not a success
+        // to report. The file is still rewritten - a copy the user edited by hand
+        // goes back to what the box means - and a definition launchd already holds
+        // is refreshed from it at the next login.
+        let held = path.exists() && agent_loaded();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| anyhow!("could not create {}: {e}", dir.display()))?;
+        }
+        std::fs::write(&path, agent_plist(&program))
+            .map_err(|e| anyhow!("could not write {}: {e}", path.display()))?;
+        if held {
+            return Ok(());
+        }
+        return launchctl("load", &path);
+    }
+
+    // Unloading before removing the file is the order that works: `KeepAlive` is
+    // the setting that would otherwise have launchd holding on to a job whose file
+    // has just gone away, and the tick only reads back as off once the file is out.
+    if path.exists() && agent_loaded() {
+        launchctl("unload", &path)?;
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        // Somebody else undid it while the window was open: that is the state the
+        // box asks for, not a failure.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!("could not remove {}: {e}", path.display())),
+    }
+}
+
+/// `launchctl load|unload -w <path>`. The `-w` is what makes it stick: without it
+/// launchd changes the job for this session only and puts the stored enabled or
+/// disabled override back at the next login, which is the opposite of what a
+/// checkbox labelled "Start at login" means.
+///
+/// A process spawn on the main thread, so it blocks the window for as long as
+/// launchd takes: tens of milliseconds, on a click the user made deliberately, and
+/// it pumps no run loop, which is what keeps `State`'s borrow across the call
+/// un-re-enterable.
+fn launchctl(operation: &str, path: &Path) -> Result<()> {
+    let output = Command::new("launchctl")
+        .arg(operation)
+        .arg("-w")
+        .arg(path)
+        .output()
+        .map_err(|e| anyhow!("could not run launchctl {operation}: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // launchd's own sentence when it has one, the exit status when it does not.
+    let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(anyhow!(
+        "launchctl {operation} failed: {}",
+        if reason.is_empty() {
+            output.status.to_string()
+        } else {
+            reason
+        }
+    ))
+}
+
+/// The LaunchAgent's XML, pointed at the binary that is running now.
+///
+/// Built as a string rather than through `SMAppService`, because that API needs
+/// macOS 13 and this binary supports macOS 12; and rather than through a plist
+/// crate, because the file is a dozen lines of a format in which the only character
+/// an executable path can trip over is the ampersand. The directory, `RunAtLoad` and
+/// `KeepAlive` are what the README's "Start at login" section documents; the label
+/// is this app's own. `RunAtLoad` starts it at login and `KeepAlive` brings it back
+/// if the process dies, which is the difference between a hotkey and a suggestion.
+fn agent_plist(program: &Path) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{AGENT_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{program}</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+</dict>
+</plist>
+"#,
+        program = xml_escape(&program.display().to_string()),
+    )
+}
+
+/// The characters XML will not take literally in element text. An ampersand is legal
+/// in a macOS path, and a plist launchd cannot parse is worse than no plist.
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 // ---- process entry -------------------------------------------------------
 
 /// The window, the menu bar item and the run loop. Returns when the user quits
@@ -1846,4 +2070,40 @@ fn startup_error(mtm: MainThreadMarker, text: &str) -> Result<()> {
     alert.runModal();
     log(&format!("startup failed: {text}"));
     Err(anyhow!(text.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The LaunchAgent is hand-built XML, so the two things that can go wrong with
+    /// it are checked here: that it says the job the README documents, and that a
+    /// path with an ampersand in it does not produce a plist launchd cannot read.
+    /// Only a Mac runs this test - the module is compiled for macOS only - but every
+    /// host compiles it.
+    #[test]
+    fn agent_plist_is_the_documented_job_and_escapes_the_path() {
+        let xml = agent_plist(Path::new(
+            "/Users/Kim & Sons/Monswitch.app/Contents/MacOS/monswitch",
+        ));
+        assert!(xml.contains(&format!("<string>{AGENT_LABEL}</string>")));
+        assert!(xml.contains(
+            "<string>/Users/Kim &amp; Sons/Monswitch.app/Contents/MacOS/monswitch</string>"
+        ));
+        assert!(xml.contains("<key>RunAtLoad</key>\n\t<true/>"));
+        assert!(xml.contains("<key>KeepAlive</key>\n\t<true/>"));
+        // Balanced, because `plutil -lint` is the only other thing that would say
+        // so, and it is not on this host.
+        for tag in ["dict", "array", "key", "string"] {
+            assert_eq!(
+                xml.matches(&format!("<{tag}>")).count(),
+                xml.matches(&format!("</{tag}>")).count(),
+                "unbalanced <{tag}>"
+            );
+        }
+        // The root element carries the version attribute, so it is checked by hand.
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(xml.contains("<plist version=\"1.0\">\n<dict>"));
+        assert!(xml.ends_with("</dict>\n</plist>\n"));
+    }
 }
