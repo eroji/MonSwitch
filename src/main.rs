@@ -20,6 +20,7 @@ mod ui_win;
 use anyhow::{Context, Result, anyhow, bail};
 use ddc_hi::{Ddc, Display};
 use monswitch::config::{self, Config};
+use monswitch::vesa;
 use std::{fs, io::Write};
 
 fn log(msg: &str) {
@@ -80,13 +81,36 @@ fn parse_num(s: &str) -> Result<u16> {
     Ok(v)
 }
 
+/// Every panel on the desk and what identifies it.
+///
+/// The `caps model:` at the end of each entry's line and the input list under it
+/// are what tell two panels apart: on Windows `ddc-hi`'s WinAPI backend reads no
+/// EDID, so every panel has the same id, no manufacturer and no model, and without
+/// them a two-monitor desk prints two identical entries and the user has no way to
+/// know which one `monswitch set` is talking to.
 fn cmd_list() -> Result<()> {
-    let displays = Display::enumerate();
+    let mut displays = Display::enumerate();
     if displays.is_empty() {
         println!("No DDC/CI-capable monitors found.");
     }
-    for (n, mut d) in displays.into_iter().enumerate() {
-        println!("[{n}] {}", ddc::describe(&d));
+    for (n, d) in displays.iter_mut().enumerate() {
+        let panel = ddc::read_panel(d);
+        println!(
+            "[{n}] {}",
+            ddc::describe(d, panel.as_ref().and_then(|p| p.model.as_deref()))
+        );
+        match panel.as_ref() {
+            None => println!("     caps: read failed"),
+            Some(panel) if panel.values.is_empty() => println!("     inputs: none"),
+            Some(panel) => {
+                let listed: Vec<String> = panel
+                    .values
+                    .iter()
+                    .map(|v| vesa::describe(*v as u16))
+                    .collect();
+                println!("     inputs: {}", listed.join(", "));
+            }
+        }
         match d.handle.get_vcp_feature(ddc::INPUT_SELECT) {
             Ok(v) => println!(
                 "     input select (VCP 0x60): current = 0x{:02X} ({})   raw sh=0x{:02X} sl=0x{:02X}",
@@ -155,9 +179,12 @@ fn main() {
             .and_then(|s| parse_num(s))
             .and_then(|v| {
                 let pattern = load_config().ok().and_then(|c| c.monitor);
-                let mut mon = ddc::find_monitor(pattern.as_deref())?;
+                let (mut mon, panel) = ddc::find_monitor(pattern.as_deref())?;
                 mon.handle.set_vcp_feature(ddc::INPUT_SELECT, v)?;
-                println!("input set to 0x{v:02X} on {}", ddc::describe(&mon));
+                println!(
+                    "input set to 0x{v:02X} on {}",
+                    ddc::describe(&mon, panel.model.as_deref())
+                );
                 Ok(())
             }),
         // `apply` answers with the panel it wrote to. The CLI's report is its exit
@@ -177,4 +204,13 @@ fn main() {
         log(&format!("error: {e:#}"));
         std::process::exit(1);
     }
+    // Leave here rather than falling off the end of `main`. Every answer this
+    // program gives has already been printed and logged by now, and running
+    // destructors on the way out means closing the DDC handles, which on Windows
+    // waits for the display driver: long enough that `monswitch set 26` printed its
+    // line and then looked hung. A one-shot command is finished when it has said
+    // its piece, and the tray path is finished too - `ui_win::run` and `ui_mac::run`
+    // only return once the user has quit, and the OS takes the icon and the hotkey
+    // registration back with the process.
+    std::process::exit(0);
 }
