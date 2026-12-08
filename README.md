@@ -8,6 +8,15 @@ Each machine's config holds the input value of the *other* machine, so pressing 
 hotkey always means "switch to the other computer". Because the keyboard is plugged into
 the monitor's USB hub, the computer currently on screen is the one that gets the hotkey.
 
+## Download
+
+Every `v*` tag publishes a GitHub Release with both platforms on it: the Windows
+`MonSwitch.exe` and the macOS (Apple Silicon) `MonSwitch.app`, built by the GitLab pipeline.
+Windows warns on the first run because the binaries are unsigned (SmartScreen: "More info"
+then "Run anyway").
+macOS needs the quarantine flag cleared after unzipping:
+`xattr -dr com.apple.quarantine MonSwitch.app`.
+
 ## Building it yourself
 
 Needs Rust (https://rustup.rs). On Windows you also need the MSVC build tools; on macOS, the Xcode command line tools.
