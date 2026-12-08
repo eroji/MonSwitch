@@ -62,6 +62,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSMenu",
     "NSMenuItem",
     "NSPopUpButton",
+    # The status label wraps at word boundaries, and `NSControl::setLineBreakMode`
+    # plus the `NSLineBreakMode` constant it takes are both gated on this class.
+    "NSParagraphStyle",
     "NSResponder",
     "NSRunningApplication",
     "NSStackView",

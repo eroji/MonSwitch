@@ -199,6 +199,16 @@ impl App {
         SetDlgItemTextW(dialog, IDC_STATUS, shown.as_ptr());
     }
 
+    /// A save or reset that failed: the same words in the status static and in
+    /// the log. A status line the user clicks past leaves nothing behind, and a
+    /// refused write is precisely the message someone has to diagnose afterwards
+    /// from the file alone.
+    unsafe fn fail(&mut self, dialog: HWND, text: impl Into<String>) {
+        let text = text.into();
+        log(&text);
+        self.say(dialog, text);
+    }
+
     /// Drop the "reading" placeholder and nothing else. The stored line and the
     /// control both have to go: the string is what the next `say` compares against,
     /// the control is what the user is looking at, and clearing one without the
@@ -354,6 +364,15 @@ impl App {
         // the edit looking like something the user picked.
         SendDlgItemMessageW(dialog, IDC_TARGET, CB_RESETCONTENT, 0, 0);
         if items.is_empty() {
+            // With no list the field is the only place the saved value can show,
+            // so it goes in as the field's own decimal text: a config that says
+            // 26 has to display 26, and that is exactly what Save parses back
+            // out of the field. `0` stays blank - it means unset and Save
+            // refuses it.
+            if target != 0 {
+                let text = wide(&vesa::describe(target));
+                SetDlgItemTextW(dialog, IDC_TARGET, text.as_ptr());
+            }
             return;
         }
         // The saved value stays pickable even when the monitor does not list it,
@@ -754,26 +773,26 @@ unsafe fn save(dialog: HWND, app: &mut App) {
     {
         // 0 is the template's "not set yet"; the CLI refuses to switch with it.
         Some(0) => {
-            app.say(dialog, "0 means unset: pick the input to switch to");
+            app.fail(dialog, "0 means unset: pick the input to switch to");
             return;
         }
         Some(value) => value,
         None => {
-            app.say(dialog, format!("target input: {}", vesa::TYPED_HINT));
+            app.fail(dialog, format!("target input: {}", vesa::TYPED_HINT));
             return;
         }
     };
     let delay = match control_text(dialog, IDC_DELAY).parse::<u64>() {
         Ok(value) if value <= DELAY_MAX => value,
         Ok(value) => {
-            app.say(
+            app.fail(
                 dialog,
                 format!("delay must be 0-{DELAY_MAX} ms, not {value}"),
             );
             return;
         }
         Err(_) => {
-            app.say(dialog, format!("delay must be 0-{DELAY_MAX} ms"));
+            app.fail(dialog, format!("delay must be 0-{DELAY_MAX} ms"));
             return;
         }
     };
@@ -781,7 +800,7 @@ unsafe fn save(dialog: HWND, app: &mut App) {
         // The message names the token that did not parse.
         Ok(writes) => writes,
         Err(e) => {
-            app.say(dialog, format!("pre-writes: {e}"));
+            app.fail(dialog, format!("pre-writes: {e}"));
             return;
         }
     };
@@ -795,7 +814,7 @@ unsafe fn save(dialog: HWND, app: &mut App) {
     };
     let path = config::config_path();
     if let Err(e) = config::save(&next) {
-        app.say(dialog, format!("could not write {}: {e}", path.display()));
+        app.fail(dialog, format!("could not write {}: {e}", path.display()));
         return;
     }
 
@@ -832,7 +851,7 @@ unsafe fn save(dialog: HWND, app: &mut App) {
             if let Err(rollback) = config::save(&app.saved_cfg) {
                 // Now they genuinely do disagree, and the user has to be told
                 // which one to fix by hand.
-                app.say(
+                app.fail(
                     dialog,
                     format!(
                         "{e}; and {} could not be put back: {rollback}",
@@ -840,7 +859,7 @@ unsafe fn save(dialog: HWND, app: &mut App) {
                     ),
                 );
             } else {
-                app.say(dialog, format!("not saved: {e}"));
+                app.fail(dialog, format!("not saved: {e}"));
             }
         }
     }
@@ -854,7 +873,7 @@ unsafe fn reset(dialog: HWND, app: &mut App) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Err(e) = std::fs::write(&path, config::template()) {
-        app.say(dialog, format!("could not write {}: {e}", path.display()));
+        app.fail(dialog, format!("could not write {}: {e}", path.display()));
         return;
     }
     let fresh = match config::load_status() {
@@ -862,14 +881,14 @@ unsafe fn reset(dialog: HWND, app: &mut App) {
         // The template went through a moment ago, so this is a filesystem or a
         // permissions problem, and the path is the useful part of the message.
         LoadStatus::Missing(at) => {
-            app.say(
+            app.fail(
                 dialog,
                 format!("{} vanished as it was written", at.display()),
             );
             return;
         }
         LoadStatus::Invalid(at, msg) => {
-            app.say(dialog, format!("{}: {msg}", at.display()));
+            app.fail(dialog, format!("{}: {msg}", at.display()));
             return;
         }
     };
@@ -884,7 +903,7 @@ unsafe fn reset(dialog: HWND, app: &mut App) {
     // those keys the template stays on disk - that is what a reset is for - but
     // the status line says the key is not live yet.
     if let Err(e) = app.hotkeys.apply(&fresh.hotkey) {
-        app.say(dialog, format!("reset, but the hotkey is not live: {e}"));
+        app.fail(dialog, format!("reset, but the hotkey is not live: {e}"));
         return;
     }
     let shown = combo_text(&fresh.hotkey);

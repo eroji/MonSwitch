@@ -31,8 +31,8 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox, NSBoxType,
     NSButton, NSColor, NSComboBox, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-    NSEventModifierFlags, NSFont, NSImage, NSLayoutAttribute, NSMenu, NSMenuItem, NSPopUpButton,
-    NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSTextFieldBezelStyle,
+    NSEventModifierFlags, NSFont, NSImage, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSPopUpButton, NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSTextFieldBezelStyle,
     NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength, NSView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask,
 };
@@ -983,6 +983,16 @@ impl App {
         }
     }
 
+    /// A save or reset that failed: the same words in the status line and in the
+    /// log. A status line the user clicks past leaves nothing behind, and a
+    /// refused write is precisely the message someone has to diagnose afterwards
+    /// from the file alone.
+    fn fail(&self, state: &mut State, text: impl Into<String>) {
+        let text = text.into();
+        log(&text);
+        self.say(state, text);
+    }
+
     /// Is the "Start at login" box ticked? Read at Save and never copied into
     /// `State`: the control is the state, so a tick taken back before the button is
     /// pressed never reaches launchd.
@@ -1127,14 +1137,26 @@ impl App {
             return;
         };
         // The items and the field's text go together: this clears the selection, and
-        // clearing the text with it is what leaves the placeholder visible instead of
-        // a number from the last read sitting in the field unchosen.
+        // each branch below then sets the text anew - the saved value when there is
+        // no list, the chosen item when there is - so a number from the last read
+        // can never sit in the field unchosen.
         combo.removeAllItems();
         if values.is_empty() {
             // The map has to be emptied with the list: Save resolves a selected index
             // against it, and a stale entry would answer for an item that is gone.
             *self.ivars().target_values.borrow_mut() = values;
-            combo.setStringValue(&ns_str(""));
+            // With no list the field is the only place the saved value can show, and
+            // on macOS the capability read always fails, so leaving it empty would
+            // hide a config that says 26 behind a placeholder and let Save act on a
+            // number the user never saw. The decimal goes in as the field's own text,
+            // which keeps the field editable and is exactly what Save parses back
+            // out of it. `0` stays blank: it means unset and Save refuses it.
+            let text = if target != 0 {
+                vesa::describe(target)
+            } else {
+                String::new()
+            };
+            combo.setStringValue(&ns_str(&text));
             return;
         }
         // The saved value stays pickable even when the monitor does not list it,
@@ -1277,7 +1299,7 @@ impl App {
                 match self.ivars().target_values.borrow().get(index as usize) {
                     Some(value) => *value,
                     None => {
-                        self.say(&mut state, format!("target input: {}", vesa::TYPED_HINT));
+                        self.fail(&mut state, format!("target input: {}", vesa::TYPED_HINT));
                         return;
                     }
                 }
@@ -1286,20 +1308,20 @@ impl App {
         // 0 is the template's "not set yet"; the CLI refuses to switch with it, and
         // on some panels writing 0 to Input Select means no source at all.
         if target == 0 {
-            self.say(&mut state, "0 means unset: pick the input to switch to");
+            self.fail(&mut state, "0 means unset: pick the input to switch to");
             return;
         }
         let delay = match field_text(self.ivars().delay.get()).parse::<u64>() {
             Ok(value) if value <= DELAY_MAX => value,
             Ok(value) => {
-                self.say(
+                self.fail(
                     &mut state,
                     format!("delay must be 0-{DELAY_MAX} ms, not {value}"),
                 );
                 return;
             }
             Err(_) => {
-                self.say(&mut state, format!("delay must be 0-{DELAY_MAX} ms"));
+                self.fail(&mut state, format!("delay must be 0-{DELAY_MAX} ms"));
                 return;
             }
         };
@@ -1308,7 +1330,7 @@ impl App {
             // The message names the token that did not parse.
             Ok(writes) => writes,
             Err(e) => {
-                self.say(&mut state, format!("pre-writes: {e}"));
+                self.fail(&mut state, format!("pre-writes: {e}"));
                 return;
             }
         };
@@ -1322,7 +1344,7 @@ impl App {
         };
         let path = config::config_path();
         if let Err(e) = config::save(&next) {
-            self.say(
+            self.fail(
                 &mut state,
                 format!("could not write {}: {e}", path.display()),
             );
@@ -1361,7 +1383,7 @@ impl App {
                 if let Err(rollback) = config::save(&state.saved_cfg) {
                     // Now they genuinely do disagree, and the user has to be told
                     // which one to fix by hand.
-                    self.say(
+                    self.fail(
                         &mut state,
                         format!(
                             "{e}; and {} could not be put back: {rollback}",
@@ -1369,7 +1391,7 @@ impl App {
                         ),
                     );
                 } else {
-                    self.say(&mut state, format!("not saved: {e}"));
+                    self.fail(&mut state, format!("not saved: {e}"));
                 }
             }
         }
@@ -1400,7 +1422,7 @@ impl App {
         }
         if let Err(e) = std::fs::write(&path, config::template()) {
             let text = format!("could not write {}: {e}", path.display());
-            self.say(&mut state, text);
+            self.fail(&mut state, text);
             return;
         }
         let fresh = match config::load_status() {
@@ -1409,12 +1431,12 @@ impl App {
             // permissions problem, and the path is the useful part of the message.
             LoadStatus::Missing(at) => {
                 let text = format!("{} vanished as it was written", at.display());
-                self.say(&mut state, text);
+                self.fail(&mut state, text);
                 return;
             }
             LoadStatus::Invalid(at, msg) => {
                 let text = format!("{}: {msg}", at.display());
-                self.say(&mut state, text);
+                self.fail(&mut state, text);
                 return;
             }
         };
@@ -1430,7 +1452,7 @@ impl App {
         // the status line says the key is not live yet.
         if let Err(e) = state.hotkeys.apply(&fresh.hotkey) {
             let text = format!("reset, but the hotkey is not live: {e}");
-            self.say(&mut state, text);
+            self.fail(&mut state, text);
             return;
         }
         let shown = combo_text(&fresh.hotkey);
@@ -1594,6 +1616,12 @@ fn wrapped_label(mtm: MainThreadMarker, width: f64) -> Retained<NSTextField> {
     let label = NSTextField::labelWithString(&ns_str(""), mtm);
     label.setTextColor(Some(&NSColor::secondaryLabelColor()));
     label.setFont(Some(&NSFont::systemFontOfSize(SMALL_FONT)));
+    // The field's default line break mode truncates the tail of the first line,
+    // and `setMaximumNumberOfLines` alone does not change that: wrapping words is
+    // this mode plus a line count of zero. Without it a save failure like
+    // "could not write /Users/.../config.json" is cut off mid-path - the one
+    // message the user has to be able to read.
+    label.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
     // Zero lines means "as many as it takes", and it is what turns the cell's line
     // breaking from truncating to wrapping.
     label.setMaximumNumberOfLines(0);
@@ -1605,7 +1633,10 @@ fn wrapped_label(mtm: MainThreadMarker, width: f64) -> Retained<NSTextField> {
     // Exactly, not at least: the window cannot resize, so a block that wanted to
     // grow would have to take the space from the controls above it. A message that
     // needs a fourth line is clipped by the cell instead, which is what the Windows
-    // status static does with the same three lines.
+    // status static does with the same three lines. At the default required
+    // priority this constraint outranks the field's vertical content hugging and
+    // compression resistance, so the stack gives the block its three lines and the
+    // wrapped text is never squeezed below them.
     label.addConstraint(&label.heightAnchor().constraintEqualToConstant(STATUS_BLOCK));
     label
 }
