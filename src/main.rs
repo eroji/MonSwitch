@@ -9,11 +9,16 @@
 
 mod ddc;
 mod hotkey;
+#[cfg(windows)]
+mod ui_win;
 
 use anyhow::{Context, Result, anyhow, bail};
 use ddc_hi::{Ddc, Display};
 use monswitch::config::{self, Config};
 use std::{fs, io::Write};
+// Only the macOS run mode needs the event loop now: Windows has a native dialog
+// and its own message pump in `ui_win`.
+#[cfg(target_os = "macos")]
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 
 fn log(msg: &str) {
@@ -95,12 +100,14 @@ fn cmd_list() -> Result<()> {
     Ok(())
 }
 
+/// The headless tao loop, macOS-only from here on: Windows runs the tray dialog
+/// in `ui_win`, which replaces this path entirely rather than sitting beside it.
+#[cfg(target_os = "macos")]
 fn cmd_run() -> Result<()> {
     let cfg = load_config()?;
 
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::new().build();
-    #[cfg(target_os = "macos")]
     {
         // Background app: no Dock icon, no menu bar.
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
@@ -146,7 +153,18 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        None | Some("run") => cmd_run(),
+        None | Some("run") => {
+            // Windows: the tray app with its settings dialog. The CLI
+            // subcommands below never start a UI.
+            #[cfg(windows)]
+            {
+                ui_win::run()
+            }
+            #[cfg(not(windows))]
+            {
+                cmd_run()
+            }
+        }
         Some("list") => cmd_list(),
         Some("set") => args
             .get(1)

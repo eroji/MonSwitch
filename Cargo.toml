@@ -21,17 +21,34 @@ toml = "1"
 # (The default "nvapi" backend would list the same monitor a second time on NVIDIA cards.)
 ddc-hi = { version = "0.4.1", default-features = false, features = ["ddc-winapi", "ddc-macos"] }
 global-hotkey = "0.11"
+
+# macOS only from here on: Windows got a native dialog with its own message pump,
+# so nothing on that side links an event loop any more.
+[target.'cfg(target_os = "macos")'.dependencies]
 tao = "0.38"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+# The settings dialog and the tray icon are plain Win32: no windowing crate, so
+# the message pump, the controls, the subclassed capture field and
+# `Shell_NotifyIconW` all come from these headers. One feature per area used.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # Not target-gated on purpose: Cargo resolves cfg() in build-dependencies
 # against the *host*, so `cfg(windows)` would drop it when cross-compiling to
 # Windows from Linux or macOS. build.rs exits early on non-Windows targets, so
 # the only cost is compiling the helper crate.
 [build-dependencies]
-winresource = "0.1"
+embed-resource = "3"
 
 [dev-dependencies]
 tempfile = "3"

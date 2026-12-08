@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+
+  <!-- What Explorer and the task manager show as the identity of this executable.
+       An application manifest, so the name is only a label: nothing is resolved
+       against it. -->
+  <assemblyIdentity type="win32" name="monswitch" version="1.0.0.0" processorArchitecture="*" language="*"/>
+
+  <!-- The app registers a global hotkey and writes VCP features to a monitor.
+       Neither needs elevation, and an elevated monswitch would sit above the very
+       windows it exists to serve: the keyboard would move to a machine whose
+       desktop it cannot draw on. asInvoker is the whole point, not a default. -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
+    <security>
+      <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
+  <!-- Common controls v6. Without this dependency the loader binds comctl32 v5
+       and every combo box, edit and button in IDD_MAIN draws in the classic
+       Windows 95 style, whatever FONT the dialog template asks for. The public
+       key token is what selects the side-by-side v6 assembly over the in-box v5
+       DLL; InitCommonControlsEx alone does not, and cannot, pick the version. -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+          type="win32"
+          name="Microsoft.Windows.Common-Controls"
+          version="6.0.0.0"
+          processorArchitecture="*"
+          publicKeyToken="6595b64144ccf1df"
+          language="*"/>
+    </dependentAssembly>
+  </dependency>
+
+  <!-- Per-monitor DPI, v2 (Windows 10 1703+, falling back to v1 and then to the
+       system value). IDD_MAIN sizes everything in dialog units off its 9pt
+       Segoe UI font, so once the process is DPI-aware the dialog manager creates
+       that font at the monitor's own height and the whole layout scales with it;
+       without this the process is DPI-unaware and the shell stretches a
+       bitmap-scaled dialog instead.
+       The two entries are read by different OS generations, which is why both are
+       here: dpiAware is the Vista/7 spelling, dpiAwareness the Windows 10 one. -->
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">permonitorv2,permonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+
+  <!-- Windows 10. Declaring the OS the app was written for is what stops the
+       shim engine applying pre-10 compatibility behaviour, and per-monitor v2 is
+       only honoured for a process that claims the 10 GUID. -->
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+
+</assembly>

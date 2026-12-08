@@ -1,9 +1,10 @@
 //! Windows resource embedding.
 //!
-//! The .exe icon and the FileDescription/ProductName strings live in the PE
-//! resource section, not in the Rust code. `winresource` shells out to windres
-//! (mingw, which is what the cross-compiled build uses) or rc.exe (native MSVC
-//! builds) and picks the right tool for the target.
+//! The icon, the dialog template and the version strings live in the PE resource
+//! section, not in Rust: `IDI_APP` is what the tray icon loads at runtime and
+//! `IDD_MAIN` is the template `CreateDialogParamW` instantiates, so the .rc is
+//! part of the program and a resource that failed to compile has to be a build
+//! failure rather than a dialog that never appears.
 
 fn main() {
     // Keyed off the *target*, not the host: the Windows exe is cross-compiled
@@ -12,18 +13,24 @@ fn main() {
         return;
     }
 
-    // Re-run only when the icon changes; the .rc itself is generated in memory.
+    // All three inputs are read by the resource compiler, so all three have to
+    // re-trigger it: without the manifest here, editing only the manifest would
+    // leave the old resources in the linked exe.
+    println!("cargo:rerun-if-changed=windows/monswitch.rc");
+    println!("cargo:rerun-if-changed=windows/monswitch.manifest");
     println!("cargo:rerun-if-changed=icon.ico");
 
-    let mut res = winresource::WindowsResource::new();
-    res.set_icon("icon.ico");
-    res.set("FileDescription", "monswitch");
-    res.set("ProductName", "monswitch");
-    res.set("OriginalFilename", "monswitch.exe");
+    // The dialog's edit and combo are common-control windows, and the capture
+    // field is subclassed with `SetWindowSubclass`: both come from comctl32,
+    // which windows-sys declares but does not ask the linker for.
+    println!("cargo:rustc-link-lib=comctl32");
 
-    // Fail loudly rather than shipping an iconless exe by accident: a missing
-    // windres/rc.exe is a broken build environment, not a tolerable warning.
-    if let Err(e) = res.compile() {
-        panic!("embedding Windows resources from icon.ico failed: {e}");
+    // Fail loudly rather than shipping an iconless, dialogless exe by accident:
+    // a missing windres/rc.exe is a broken build environment, not a tolerable
+    // warning, and `manifest_required` also reports "compiler not found".
+    if let Err(e) =
+        embed_resource::compile("windows/monswitch.rc", embed_resource::NONE).manifest_required()
+    {
+        panic!("compiling windows/monswitch.rc failed: {e}");
     }
 }

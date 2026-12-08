@@ -1,0 +1,107 @@
+// monswitch's Windows resources: the tray icon, the settings dialog template and
+// the version block Explorer shows.
+//
+// The ids below are mirrored as consts in src/ui_win.rs. They have to match in
+// both places: the .rc names the controls and Rust looks them up by id at
+// runtime, so a mismatch compiles fine and then finds no control.
+//
+// The version numbers are not read from Cargo.toml, because nothing here parses
+// it: they are a second place to bump on a release (or, better, to delete by
+// passing them to embed-resource as -D macros from build.rs).
+
+#include <windows.h>
+
+#define IDD_MAIN   101
+#define IDI_APP    102
+
+#define IDC_MONITOR    1001
+#define IDC_CURRENT    1002
+#define IDC_TARGET     1003
+#define IDC_HOTKEY     1004
+#define IDC_DELAY      1005
+#define IDC_PREWRITES  1006
+#define IDC_SAVE       1007
+#define IDC_RESET      1008
+#define IDC_CLOSE      1009
+#define IDC_STATUS     1010
+
+IDI_APP ICON "icon.ico"
+
+// The application manifest: id 1 of RT_MANIFEST (= 24) is where the loader looks
+// for it. It selects comctl32 v6 (themed controls instead of the classic grey),
+// declares the app per-monitor DPI aware, and states `asInvoker` so the tray app
+// never asks for elevation. The path is read relative to this file, which is how
+// windres finds it; a native `rc.exe` build runs from the package root and would
+// need "windows/monswitch.manifest" instead.
+1 RT_MANIFEST "monswitch.manifest"
+
+// DLU units: the font below decides what they mean in pixels, so the layout
+// survives a DPI or font change without touching a single coordinate.
+IDD_MAIN DIALOGEX 0, 0, 260, 210
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "monswitch"
+FONT 9, "Segoe UI", 400, 0, 0x0
+BEGIN
+    LTEXT           "Monitor", -1, 7, 8, 50, 8
+    // The list is runtime data (what DDC/CI answers), so it is filled in code;
+    // the height here is the dropped-down height.
+    COMBOBOX        IDC_MONITOR, 60, 6, 140, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT           "Current input", -1, 7, 24, 50, 8
+    LTEXT           "-", IDC_CURRENT, 60, 24, 140, 8
+
+    LTEXT           "Target input", -1, 7, 40, 50, 8
+    // Editable, not a list: a monitor whose capability string declares no input
+    // list still has to be configurable, and the field is where that hex value
+    // is typed.
+    COMBOBOX        IDC_TARGET, 60, 38, 140, 200, CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT           "Hotkey", -1, 7, 58, 50, 8
+    EDITTEXT        IDC_HOTKEY, 60, 56, 140, 14, ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP
+    LTEXT           "Click the box, press the combo. Esc cancels.", -1, 60, 72, 190, 8
+
+    GROUPBOX        "Advanced", -1, 7, 86, 246, 46
+    LTEXT           "Delay (ms)", -1, 14, 100, 45, 8
+    EDITTEXT        IDC_DELAY, 62, 98, 40, 14, ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "Pre-writes", -1, 112, 100, 45, 8
+    EDITTEXT        IDC_PREWRITES, 160, 98, 86, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "e.g. 0xE7=0x01, 0xE8=0x02", -1, 160, 114, 86, 8
+
+    LTEXT           "Switch now is in the tray icon's menu.", -1, 7, 142, 120, 16
+    // Save is the default button: Enter in any field except the capture, which
+    // takes the key for itself, means save.
+    DEFPUSHBUTTON   "Save", IDC_SAVE, 133, 141, 38, 15
+    PUSHBUTTON      "Reset", IDC_RESET, 174, 141, 38, 15
+    PUSHBUTTON      "Close", IDC_CLOSE, 215, 141, 38, 15
+
+    // Wide enough for three wrapped lines: config parse errors are whole serde
+    // sentences and the user has to be able to read the key it names.
+    LTEXT           "", IDC_STATUS, 7, 164, 246, 40
+END
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "monswitch"
+            VALUE "FileVersion", "0.1.0.0"
+            VALUE "InternalName", "monswitch.exe"
+            VALUE "OriginalFilename", "monswitch.exe"
+            VALUE "ProductName", "monswitch"
+            VALUE "ProductVersion", "0.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
