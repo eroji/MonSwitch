@@ -16,13 +16,14 @@ Needs Rust (https://rustup.rs). On Windows you also need the MSVC build tools; o
 cargo build --release
 ```
 
-The binary ends up at `target/release/monswitch` (or `monswitch.exe` on Windows).
+The binary ends up at `target/release/monswitch` (CI ships it as `MonSwitch.exe` on
+Windows and `MonSwitch.app` on macOS).
 CI builds wrap it in `MonSwitch.app` (that is where macOS takes the icon from); a local `cargo build` gives you just the binary.
 
 Prebuilt macOS (Apple Silicon) binaries come from the `build:macos` job in the
 GitLab pipeline: push a `v*` tag, or run a pipeline from the web UI, then
 download the `MonSwitch.app` artifact from the pipeline page. The Windows
-`monswitch.exe` is cross-compiled by the `build:windows` job on the shared
+`MonSwitch.exe` is cross-compiled by the `build:windows` job on the shared
 Docker runner (mingw-w64, no Windows machine involved).
 
 A bundle downloaded from CI is quarantined by Gatekeeper; clear the flag before
@@ -102,7 +103,7 @@ delay_ms = 0                 # raise to ~150 only if the keys go to the wrong ho
 # value = 0x01
 ```
 
-Windows may warn about `monswitch.exe` the first time — it is unsigned and new, which is
+Windows may warn about `MonSwitch.exe` the first time — it is unsigned and new, which is
 what SmartScreen reacts to. Allow it once, or sign the binary.
 
 ## Start at login

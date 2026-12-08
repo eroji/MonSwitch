@@ -64,7 +64,7 @@ build:macos:
   artifacts:
     # CI_COMMIT_REF_SLUG is the tag on a tag pipeline and the branch name on a
     # web run, so this is never empty.
-    name: "monswitch-$CI_COMMIT_REF_SLUG-macos-arm64"
+    name: "MonSwitch-$CI_COMMIT_REF_SLUG-macos-arm64"
     paths:
       - dist/MonSwitch.app
       - README.md
@@ -148,9 +148,9 @@ build:windows:
   image: rust:1-slim
   interruptible: true
   artifacts:
-    name: "monswitch-$CI_COMMIT_REF_SLUG-windows-x64"
+    name: "MonSwitch-$CI_COMMIT_REF_SLUG-windows-x64"
     paths:
-      - dist/monswitch.exe
+      - dist/MonSwitch.exe
       - README.md
     expire_in: 1 year
   script:
@@ -167,4 +167,4 @@ build:windows:
     # means build.rs never embedded them.
     - x86_64-w64-mingw32-objdump -h target/x86_64-pc-windows-gnu/release/monswitch.exe | grep -q '\.rsrc'
     - mkdir -p dist
-    - cp target/x86_64-pc-windows-gnu/release/monswitch.exe dist/
+    - cp target/x86_64-pc-windows-gnu/release/monswitch.exe dist/MonSwitch.exe
