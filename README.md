@@ -106,6 +106,20 @@ delay_ms = 0                 # raise to ~150 only if the keys go to the wrong ho
 Windows may warn about `MonSwitch.exe` the first time — it is unsigned and new, which is
 what SmartScreen reacts to. Allow it once, or sign the binary.
 
+## Install (Windows)
+
+The window has an **Install…** button next to Save. It copies `MonSwitch.exe` to
+`%LOCALAPPDATA%\Programs\MonSwitch`, adds a Start-menu shortcut, and points the
+autostart entry at that copy with `--tray`, then offers to restart into it. Nothing
+needs administrator rights and your settings in `%APPDATA%\monswitch` are untouched.
+
+Once it runs from there the button reads **Uninstall…**: that removes the shortcut and
+the autostart entry and schedules the exe for deletion at the next restart (a running
+image cannot delete itself). Settings stay.
+
+macOS has no button for this: the app is installed by moving `MonSwitch.app` wherever you
+want it and dragging it to Login Items if you want it at login.
+
 ## Start at login
 
 Tick **Start with Windows** / **Start at login** in the window and Save. That is the whole
