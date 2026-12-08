@@ -17,11 +17,12 @@ cargo build --release
 
 The binary ends up at `target/release/monswitch` (or `monswitch.exe` on Windows).
 
-Prebuilt binaries for Windows x64 and macOS Apple Silicon come from the `build`
-workflow: run it manually from the Actions tab, or push a `v*` tag to get them
-attached to a GitHub Release.
+Prebuilt macOS (Apple Silicon) binaries come from the `build:macos` job in the
+GitLab pipeline: push a `v*` tag, or run a pipeline from the web UI, then
+download the artifact from the pipeline page. Windows binaries need a Windows
+runner; until there is one, build on Windows with `cargo build --release`.
 
-On macOS an unsigned download is quarantined; after unzipping run
+A binary downloaded from CI is quarantined by Gatekeeper; after unzipping run
 `xattr -d com.apple.quarantine monswitch` (or right-click → Open) before
 running it.
 

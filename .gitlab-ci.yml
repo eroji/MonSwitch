@@ -1,0 +1,58 @@
+# monswitch pipeline: build the macOS (Apple Silicon) binary on the Mac Studio.
+#
+# Release-only, like the rest of the group: a vMAJOR.MINOR.PATCH tag is the only
+# push that builds. "Run pipeline" from the web UI also builds, so the pipeline
+# can be tested without tagging:
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# Download the binary from Build > Pipelines > the pipeline > build:macos >
+# Browse artifacts.
+#
+# Runner, once on the Mac Studio (shell executor, tag `macos`):
+#   brew install gitlab-runner
+#   sudo gitlab-runner register --non-interactive \
+#     --url https://gitlab.dotslash.io/ \
+#     --token "$RUNNER_TOKEN" \
+#     --executor shell --description "mac studio" --tag-list macos
+#   sudo gitlab-runner install --user=jimmy
+#   sudo gitlab-runner start && sudo gitlab-runner verify
+#
+# Register with sudo: the installed service reads /etc/gitlab-runner/config.toml,
+# not the registering user's ~/.gitlab-runner/config.toml.
+#
+# A shell runner inherits almost no environment, so the job sources rustup's env
+# itself. The runner user needs rustup and the Xcode command line tools.
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+stages: [build]
+
+build:macos:
+  stage: build
+  tags: [macos]
+  interruptible: true
+  artifacts:
+    # CI_COMMIT_REF_SLUG is the tag on a tag pipeline and the branch name on a
+    # web run, so this is never empty.
+    name: "monswitch-$CI_COMMIT_REF_SLUG-macos-arm64"
+    paths:
+      - target/release/monswitch
+      - README.md
+    expire_in: 1 year
+  script:
+    # rustup installs into ~/.cargo and a shell runner's environment has none of
+    # it; source the env file rather than assuming PATH.
+    - . "$HOME/.cargo/env"
+    - cargo build --release --locked
+    # Fail loudly on a non-Apple-Silicon runner: IOAVService, which the macOS DDC
+    # backend uses, only exists on arm64.
+    - file target/release/monswitch | grep -q arm64
+    # Ad-hoc signature: a copied binary is then signed-but-untrusted instead of
+    # corrupt. Gatekeeper still needs the quarantine flag cleared by hand.
+    - codesign --force --sign - target/release/monswitch
+    # Proves the binary executes; needs no monitor attached.
+    - ./target/release/monswitch config
