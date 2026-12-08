@@ -134,10 +134,12 @@ const TRAY_ID: u32 = 1;
 /// Token for the one subclassed control.
 const HOTKEY_SUBCLASS: usize = 1;
 
-/// The status line while the opening DDC reads are in flight. Jobs clear it only
-/// while it is still this text, so the config error that opened the window on a
-/// broken file is not wiped by a read finishing afterwards.
-const READING: &str = "reading the monitor\u{2019}s inputs\u{2026}";
+/// What the status line says while each background read is in flight. Only the
+/// oldest one still running is named: the window starts both at once and either
+/// can answer first, so the line says "reading the monitor's inputs" from the
+/// moment the monitor list arrives until the panel does.
+const READING_MONITORS: &str = "reading monitors\u{2026}";
+const READING_TARGETS: &str = "reading the monitor\u{2019}s inputs\u{2026}";
 
 /// Window title, caption and tray tooltip. The second instance finds the running
 /// one by this text, so it is a contract with `FindWindowW` as much as a label.
@@ -160,6 +162,26 @@ enum JobResult {
     Applied(Result<String, String>),
 }
 
+/// A background read the dialog can have in flight, and the line the status
+/// shows while it is the oldest one outstanding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// `ddc::list_displays`: the monitor combo's items.
+    Monitors,
+    /// `ddc::read_targets`: the current input and the list the panel declares.
+    Targets,
+}
+
+impl Read {
+    /// What the status line says while this read is being waited for.
+    fn text(self) -> &'static str {
+        match self {
+            Read::Monitors => READING_MONITORS,
+            Read::Targets => READING_TARGETS,
+        }
+    }
+}
+
 /// Everything the dialog owns: one of these, boxed, reached through the pointer
 /// stored in `DWLP_USER` between `WM_INITDIALOG` and `WM_NCDESTROY`. There is no
 /// global, so a second dialog cannot exist by accident and no callback can be
@@ -174,6 +196,19 @@ struct App {
     saved_cfg: Config,
     /// Last status line, so a control refresh can put it back.
     status: String,
+    /// The reads whose results have not arrived yet, oldest first. The dialog
+    /// opens two at once and either can answer first, so "is anything still
+    /// being read?" has to be answered from this list and not from what the
+    /// status line says: the first answer must not blank the line the second
+    /// read is still entitled to, and re-showing the dialog can put a second
+    /// pair in flight before the first has been collected.
+    reads: Vec<Read>,
+    /// The status line is one of the reading texts, which is the only case in
+    /// which a read may overwrite or clear it. Every other line - the config
+    /// error that opened the window, a save that failed, a switch that worked -
+    /// is a message the user has not read yet, and `say` takes the line back
+    /// from the reads when it puts one up.
+    reading: bool,
     /// The monitor combo's items, index for index.
     displays: Vec<ddc::DisplayEntry>,
     /// The last read of the monitor the combo names.
@@ -190,6 +225,10 @@ impl App {
     /// Put `text` in the status line and keep it as the dialog's state.
     unsafe fn say(&mut self, dialog: HWND, text: impl Into<String>) {
         self.status = text.into();
+        // Nothing a read is waiting for can explain this line away: from now on
+        // only the user can change it. `show_reading` claims it back for a read
+        // that is still in flight, after its own call to this.
+        self.reading = false;
         let shown = wide(&self.status);
         SetDlgItemTextW(dialog, IDC_STATUS, shown.as_ptr());
     }
@@ -204,16 +243,40 @@ impl App {
         self.say(dialog, text);
     }
 
-    /// Drop the "reading" placeholder and nothing else. The stored line and the
-    /// control both have to go: the string is what the next `say` compares against,
-    /// the control is what the user is looking at, and clearing one without the
-    /// other leaves a dialog saying "reading the monitor's inputs" after the monitor
-    /// answered. Anything that is not this exact text is an error the user has not
-    /// read yet, so it stays.
-    unsafe fn clear_reading(&mut self, dialog: HWND) {
-        if self.status == READING {
-            self.status = String::new();
-            SetDlgItemTextW(dialog, IDC_STATUS, wide("").as_ptr());
+    /// A read is on its way: take the line for it, unless the line is holding a
+    /// message the user has not read yet. The oldest read in flight is the one
+    /// named, so the second read starting leaves the first one's line standing.
+    unsafe fn read_started(&mut self, dialog: HWND, read: Read) {
+        self.reads.push(read);
+        self.show_reading(dialog);
+    }
+
+    /// A read has answered, with the list or with a failure: either way the
+    /// window is not waiting for it any more, and the line moves to the read
+    /// still in flight or back to empty when none is.
+    unsafe fn read_done(&mut self, dialog: HWND, read: Read) {
+        // Remove one, not all: re-showing the dialog can put a second list read
+        // in flight while the first is still running, and each answer pays for
+        // exactly one of them.
+        if let Some(at) = self.reads.iter().position(|running| *running == read) {
+            self.reads.remove(at);
+        }
+        self.show_reading(dialog);
+    }
+
+    /// Draw the status line the reads are owed: the oldest one still in flight,
+    /// or nothing at once the last has answered. Only a line that is empty or
+    /// already a read's is drawn over - a config error, a failed save or a
+    /// finished switch is a message the user has not read, and `say` has already
+    /// taken the line out of the reads' hands by setting `reading` to false.
+    unsafe fn show_reading(&mut self, dialog: HWND) {
+        let text = match self.reads.first() {
+            Some(read) => read.text(),
+            None => "",
+        };
+        if self.reading || self.status.is_empty() {
+            self.say(dialog, text);
+            self.reading = !text.is_empty();
         }
     }
 
@@ -253,9 +316,6 @@ impl App {
         // it did not read anything. The monitor combo is left empty on purpose for the
         // same reason - its entries are what the read is for.
         self.fill_targets(dialog);
-        if self.status.is_empty() {
-            self.say(dialog, READING);
-        }
         read_monitors(dialog, self);
         read_targets(dialog, self);
     }
@@ -474,6 +534,8 @@ pub fn run() -> Result<()> {
             cfg,
             saved_cfg,
             status,
+            reads: Vec::new(),
+            reading: false,
             displays: Vec::new(),
             targets: ddc::Targets::default(),
             capture: None,
@@ -1098,12 +1160,13 @@ unsafe fn job_done(dialog: HWND, app: &mut App) {
     for job in taken {
         match job {
             JobResult::DisplayList(Ok(displays)) => {
+                app.read_done(dialog, Read::Monitors);
                 app.displays = displays;
                 app.fill_monitors(dialog);
             }
             JobResult::Targets(Ok(targets)) => {
+                app.read_done(dialog, Read::Targets);
                 app.targets = targets;
-                app.clear_reading(dialog);
                 app.fill_targets(dialog);
             }
             JobResult::Applied(Ok(panel)) => {
@@ -1117,8 +1180,16 @@ unsafe fn job_done(dialog: HWND, app: &mut App) {
                     target = vesa::describe(value),
                 ));
             }
-            JobResult::Targets(Err(e)) | JobResult::DisplayList(Err(e)) => {
-                app.clear_reading(dialog);
+            // The read is over either way, and the failure is the more important
+            // thing to say: it goes up even if it has just overwritten the other
+            // read's line, which the other read will not take back (`say` has
+            // taken the line out of the reads' hands).
+            JobResult::DisplayList(Err(e)) => {
+                app.read_done(dialog, Read::Monitors);
+                app.say(dialog, e)
+            }
+            JobResult::Targets(Err(e)) => {
+                app.read_done(dialog, Read::Targets);
                 app.say(dialog, e)
             }
             JobResult::Applied(Err(e)) => app.say(dialog, format!("switch failed: {e}")),
@@ -1281,14 +1352,16 @@ unsafe fn switch_now(dialog: HWND, app: &mut App) {
 }
 
 /// The monitor combo's items, off the UI thread.
-unsafe fn read_monitors(dialog: HWND, app: &App) {
+unsafe fn read_monitors(dialog: HWND, app: &mut App) {
+    app.read_started(dialog, Read::Monitors);
     spawn_job(dialog, app, || {
         JobResult::DisplayList(ddc::list_displays().map_err(|e| format!("{e:#}")))
     });
 }
 
 /// The selected monitor's current input and declared input list.
-unsafe fn read_targets(dialog: HWND, app: &App) {
+unsafe fn read_targets(dialog: HWND, app: &mut App) {
+    app.read_started(dialog, Read::Targets);
     let pattern = app.cfg.monitor.clone();
     spawn_job(dialog, app, move || {
         JobResult::Targets(ddc::read_targets(pattern.as_deref()).map_err(|e| format!("{e:#}")))

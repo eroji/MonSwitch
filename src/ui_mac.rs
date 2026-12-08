@@ -13,11 +13,11 @@
 //! `windowShouldClose:` hides it, and the application delegate says the last
 //! window closing is no reason to quit. Only the menu's Quit stops the hotkey.
 //!
-//! DDC/CI is why there are job threads here too: a capability-string read costs
-//! hundreds of milliseconds per monitor and a VCP write can block for a second on
-//! a panel that has stopped answering, so no `ddc::` call ever runs on the main
-//! thread. A worker drops its result in a shared queue and a repeating timer moves
-//! it into the controls.
+//! DDC/CI is why there are job threads here too: a VCP read or write can block
+//! for a second on a panel that has stopped answering and tens of seconds on one
+//! that has gone to sleep, so no `ddc::` call ever runs on the main thread. A
+//! worker drops its result in a shared queue and a repeating timer moves it into
+//! the controls.
 
 use crate::{ddc, hotkey, log, parse_num};
 use anyhow::{Result, anyhow};
@@ -47,10 +47,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-/// The status line while the opening DDC reads are in flight. Jobs clear it only
-/// while it is still this text, so the config error that opened the window on a
-/// broken file is not wiped by a read finishing afterwards.
-const READING: &str = "reading the monitor\u{2019}s inputs\u{2026}";
+/// What the status line says while each background read is in flight. Only the
+/// oldest one still running is named: the window starts both at once and either
+/// can answer first, so the line says "reading the monitor's inputs" from the
+/// moment the monitor list arrives until the panel does.
+const READING_MONITORS: &str = "reading monitors\u{2026}";
+const READING_TARGETS: &str = "reading the monitor\u{2019}s inputs\u{2026}";
 
 /// Window title and menu bar tooltip.
 const APP_TITLE: &str = "monswitch";
@@ -135,6 +137,26 @@ enum JobResult {
     Applied(Result<String, String>),
 }
 
+/// A background read the window can have in flight, and the line the status
+/// shows while it is the oldest one outstanding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// `ddc::list_displays`: the monitor popup's items.
+    Monitors,
+    /// `ddc::read_targets`: the current input and the list the panel declares.
+    Targets,
+}
+
+impl Read {
+    /// What the status line says while this read is being waited for.
+    fn text(self) -> &'static str {
+        match self {
+            Read::Monitors => READING_MONITORS,
+            Read::Targets => READING_TARGETS,
+        }
+    }
+}
+
 /// Everything the window owns. One of these, in a `RefCell`, reached through the
 /// application delegate's ivars: there is no global, so a second window cannot
 /// exist by accident and no callback can hold a stale reference.
@@ -154,6 +176,19 @@ struct State {
     saved_cfg: Config,
     /// Last status line, so a control refresh can put it back.
     status: String,
+    /// The reads whose results have not arrived yet, oldest first. The window
+    /// opens two at once and either can answer first, so "is anything still
+    /// being read?" has to be answered from this list and not from what the
+    /// status line says: the first answer must not blank the line the second
+    /// read is still entitled to, and showing the window again can put a second
+    /// pair in flight before the first has been collected.
+    reads: Vec<Read>,
+    /// The status line is one of the reading texts, which is the only case in
+    /// which a read may overwrite or clear it. Every other line - the config
+    /// error that opened the window, a failed save, a switch that worked - is a
+    /// message the user has not read yet, and `say` takes the line back from the
+    /// reads when it puts one up.
+    reading: bool,
     /// The monitor popup's items, index for index.
     displays: Vec<ddc::DisplayEntry>,
     /// The last read of the monitor the popup names.
@@ -255,7 +290,7 @@ define_class!(
                 // by name, so the config saves nothing and `find_monitor` probes.
                 state.cfg.monitor = entry.pattern.clone();
             }
-            self.read_targets(&state);
+            self.read_targets(&mut state);
         }
 
         #[unsafe(method(save:))]
@@ -314,12 +349,13 @@ define_class!(
             for job in taken {
                 match job {
                     JobResult::DisplayList(Ok(displays)) => {
+                        self.read_done(&mut state, Read::Monitors);
                         state.displays = displays;
                         self.fill_monitors(&mut state);
                     }
                     JobResult::Targets(Ok(targets)) => {
+                        self.read_done(&mut state, Read::Targets);
                         state.targets = targets;
-                        self.clear_reading(&mut state);
                         self.fill_targets(&mut state);
                     }
                     JobResult::Applied(Ok(panel)) => {
@@ -333,8 +369,17 @@ define_class!(
                             target = vesa::describe(value),
                         ));
                     }
-                    JobResult::Targets(Err(e)) | JobResult::DisplayList(Err(e)) => {
-                        self.clear_reading(&mut state);
+                    // The read is over either way, and the failure is the more
+                    // important thing to say: it goes up even if it has just
+                    // overwritten the other read's line, which the other read will
+                    // not take back (`say` has taken the line out of the reads'
+                    // hands).
+                    JobResult::DisplayList(Err(e)) => {
+                        self.read_done(&mut state, Read::Monitors);
+                        self.say(&mut state, e)
+                    }
+                    JobResult::Targets(Err(e)) => {
+                        self.read_done(&mut state, Read::Targets);
                         self.say(&mut state, e)
                     }
                     JobResult::Applied(Err(e)) => {
@@ -922,15 +967,12 @@ impl App {
             // read is for.
             self.fill_targets(&mut state);
             // The status `run` worked out (a missing or broken config, a refused
-            // hotkey) goes up as it stands; only a clean start shows "reading".
-            let pending = if state.status.is_empty() {
-                READING.to_string()
-            } else {
-                std::mem::take(&mut state.status)
-            };
+            // hotkey) goes up as it stands; a clean start leaves the line empty,
+            // which is what lets the two reads below say what they are reading.
+            let pending = std::mem::take(&mut state.status);
             self.say(&mut state, pending);
-            self.read_monitors(&state);
-            self.read_targets(&state);
+            self.read_monitors(&mut state);
+            self.read_targets(&mut state);
         }
 
         // Hidden unless the config needs the user or the hotkey would not take.
@@ -939,20 +981,50 @@ impl App {
         }
     }
 
-    /// Drop the "reading" placeholder and nothing else. Both the stored line and
-    /// the label have to go: the string is what a later `say` compares against, and
-    /// the label is what the user is looking at, so clearing one without the other
-    /// leaves a window that says "reading" after the monitor answered. An error the
-    /// user has not read yet is not this text, so it stays.
-    fn clear_reading(&self, state: &mut State) {
-        if state.status == READING {
-            self.say(state, String::new());
+    /// A read is on its way: take the line for it, unless the line is holding a
+    /// message the user has not read yet. The oldest read in flight is the one
+    /// named, so the second read starting leaves the first one's line standing.
+    fn read_started(&self, state: &mut State, read: Read) {
+        state.reads.push(read);
+        self.show_reading(state);
+    }
+
+    /// A read has answered, with the list or with a failure: either way the window
+    /// is not waiting for it any more, and the line moves to the read still in
+    /// flight or back to empty when none is.
+    fn read_done(&self, state: &mut State, read: Read) {
+        // Remove one, not all: showing the window again can put a second list read
+        // in flight while the first is still running, and each answer pays for
+        // exactly one of them.
+        if let Some(at) = state.reads.iter().position(|running| *running == read) {
+            state.reads.remove(at);
+        }
+        self.show_reading(state);
+    }
+
+    /// Draw the status line the reads are owed: the oldest one still in flight,
+    /// or nothing at all once the last has answered. Only a line that is empty or
+    /// already a read's is drawn over - a config error, a failed save or a
+    /// finished switch is a message the user has not read, and `say` has already
+    /// taken the line out of the reads' hands by setting `reading` to false.
+    fn show_reading(&self, state: &mut State) {
+        let text = match state.reads.first() {
+            Some(read) => read.text(),
+            None => "",
+        };
+        if state.reading || state.status.is_empty() {
+            self.say(state, text);
+            state.reading = !text.is_empty();
         }
     }
 
     /// Put `text` in the status line and keep it as the window's state.
     fn say(&self, state: &mut State, text: impl Into<String>) {
         state.status = text.into();
+        // Nothing a read is waiting for can explain this line away: from now on
+        // only the user can change it. `show_reading` claims it back for a read
+        // that is still in flight, after its own call to this.
+        state.reading = false;
         if let Some(label) = self.ivars().status.get() {
             label.setStringValue(&NSString::from_str(&state.status));
         }
@@ -995,9 +1067,9 @@ impl App {
         // Reading again on show is the difference between a window that reflects
         // the desk and one that remembers it: the usual reason to open it is that
         // something was just plugged in or switched.
-        let state = self.ivars().state.borrow();
-        self.read_monitors(&state);
-        self.read_targets(&state);
+        let mut state = self.ivars().state.borrow_mut();
+        self.read_monitors(&mut state);
+        self.read_targets(&mut state);
     }
 
     /// Put the window away. The hotkey is re-registered on the way out rather than
@@ -1102,12 +1174,13 @@ impl App {
         // Only what this panel declared, and nothing else. A capability read that
         // failed, or a string with no `60(...)`, leaves the list empty rather than
         // filled with every MCCS input value: such a list is a claim about a monitor
-        // this app failed to ask, and on macOS the read fails outright, so it would
-        // be 27 numbers offered for a panel with four real ones. The saved value is
-        // never appended as an extra item either - a number left over from an old
-        // experiment must not reappear as if the monitor offered it. The field is
-        // editable and Save takes any number in it, so the value off the panel's own
-        // OSD is still one keystroke away, and the placeholder spells out the form.
+        // this app failed to ask. On macOS the string is never read at all (see
+        // `ddc::read_panel`), so the list is empty by design there and this field is
+        // the typed one. The saved value is never appended as an extra item either -
+        // a number left over from an old experiment must not reappear as if the
+        // monitor offered it. The field is editable and Save takes any number in it,
+        // so the value off the panel's own OSD is still one keystroke away, and the
+        // placeholder spells out the form.
         let values: Vec<u16> = state.targets.values.iter().map(|v| *v as u16).collect();
 
         let Some(combo) = self.ivars().targets.get() else {
@@ -1165,15 +1238,18 @@ impl App {
         }
     }
 
-    /// The monitor popup's items, off the main thread.
-    fn read_monitors(&self, state: &State) {
+    /// The monitor popup's items, off the main thread. The read says what it is
+    /// doing until the answer arrives.
+    fn read_monitors(&self, state: &mut State) {
+        self.read_started(state, Read::Monitors);
         self.spawn_job(state, || {
             JobResult::DisplayList(ddc::list_displays().map_err(|e| format!("{e:#}")))
         });
     }
 
-    /// The selected monitor's current input and declared input list.
-    fn read_targets(&self, state: &State) {
+    /// The selected monitor's current input and declared input list, likewise.
+    fn read_targets(&self, state: &mut State) {
+        self.read_started(state, Read::Targets);
         let pattern = state.cfg.monitor.clone();
         self.spawn_job(state, move || {
             JobResult::Targets(ddc::read_targets(pattern.as_deref()).map_err(|e| format!("{e:#}")))
@@ -1395,7 +1471,7 @@ impl App {
         self.say(&mut state, format!("reset to defaults; {shown} is live"));
         log("reset the config to the template");
         // The template names a monitor, so the input list has to be read again.
-        self.read_targets(&state);
+        self.read_targets(&mut state);
     }
 
     // ---- capture, driven by `CaptureField` -------------------------------
@@ -1939,6 +2015,8 @@ pub fn run() -> Result<()> {
         cfg,
         saved_cfg,
         status,
+        reads: Vec::new(),
+        reading: false,
         displays: Vec::new(),
         targets: ddc::Targets::default(),
         capture: None,

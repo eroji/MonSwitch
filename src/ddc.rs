@@ -146,7 +146,25 @@ where
 ///
 /// Takes `&mut` because every DDC read does, and is deliberately free of any
 /// choice about *which* panel to ask: that is [`find_monitor`]'s job.
+///
+/// On macOS there is nothing to ask and no cheap way to be told so: the gate
+/// below makes this answer "the panel said nothing", the same answer a panel that
+/// will not talk gives.
 pub fn read_panel(display: &mut Display) -> Option<Panel> {
+    // The capability string is a Windows read, and only because the Windows
+    // backend needs it: WinAPI reads no EDID, so `model(...)` is the only name a
+    // Windows panel has and `60(...)` the only list of what it takes. macOS has
+    // both from the EDID its own backend already parsed into `DisplayInfo`, and
+    // its capability read is not one that fails fast: `ddc-macos` blocks in the
+    // transport until it times out, tens of seconds per panel, for a string that
+    // then yields nothing. A settings window must not spend a minute on the wire
+    // to learn nothing, so on that platform nothing is asked and every caller
+    // falls back the way it already does for a silent panel - identity from
+    // `DisplayInfo::model_name` or the id, no declared inputs, which is what
+    // leaves the target control with no items and a field the user types in.
+    if !cfg!(target_os = "windows") {
+        return None;
+    }
     let string = match display.handle.capabilities_string() {
         Ok(string) => string,
         Err(e) => {
@@ -304,7 +322,9 @@ fn choose(pattern: Option<&str>, displays: &[Display]) -> Result<(usize, Vec<Opt
     // (its name, its input list, and the listing in step 5) rather than read
     // once per question. A probe thread that died or a panel that vanished
     // between the two enumerations reads as the same silence as a panel that
-    // would not answer.
+    // would not answer. On macOS `read_panel` asks for nothing at all, so this
+    // costs a thread per panel and returns the empty answer, and steps 3 and 4
+    // below are what chooses there.
     let panels: Vec<Option<Panel>> = probe_panels(count, read_panel)
         .into_iter()
         .map(|read| read.flatten())
@@ -503,11 +523,13 @@ fn ambiguous(
 /// Every connected monitor, for a combo box.
 ///
 /// Reads every panel's capability string, which is where the only name a Windows
-/// panel has is written. That is a DDC transaction per panel, all of them run at
-/// once by [`probe_panels`] so a sleeping panel cannot hold the combo empty for
-/// its timeout and then hand over to the next sleeper's; both settings windows
-/// still run this on a worker thread rather than in the window procedure,
-/// because the caller cannot pump window messages while it waits either way.
+/// panel has is written - on macOS [`read_panel`] asks for nothing, so the labels
+/// there come from the EDID name the backend already read, or the id. That read is
+/// a DDC transaction per panel, all of them run at once by [`probe_panels`] so a
+/// sleeping panel cannot hold the combo empty for its timeout and then hand over to
+/// the next sleeper's; both settings windows still run this on a worker thread
+/// rather than in the window procedure, because the caller cannot pump window
+/// messages while it waits either way.
 pub fn list_displays() -> Result<Vec<DisplayEntry>> {
     let displays = Display::enumerate();
     if displays.is_empty() {
@@ -696,8 +718,9 @@ pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     // Picking the panel usually meant reading this string already, so its input
     // list is used rather than asking the same panel twice. Empty means either that
     // the string declares nothing (a real answer, and the fallback below reads it
-    // again to find out nothing new) or that the panel was chosen without a read at
-    // all - matched by name, or the only one here.
+    // again to find out nothing new), that the panel was chosen without a read at
+    // all - matched by name, or the only one here - or that this is macOS, where
+    // neither read is made and the list is always empty.
     let values = if !panel.values.is_empty() {
         panel.values
     } else {
