@@ -938,10 +938,13 @@ impl App {
             let mut state = ivars.state.borrow_mut();
             self.fill_advanced(&mut state);
             self.fill_hotkey(&mut state);
-            // The config's own target goes up first: until the read answers the
-            // field shows what is on disk rather than nothing, and a monitor that
-            // never answers leaves a usable window behind. The monitor popup is
-            // left empty on purpose - its entries are what the read is for.
+            // Nothing is shown for the target yet: with no read in hand there is no
+            // list to fill and no number this app can claim about the panel, so the
+            // field is empty and carries its placeholder, and the current input says
+            // unknown. A monitor that never answers leaves exactly that behind, which
+            // is the window admitting it did not read anything. The monitor popup is
+            // left empty on purpose for the same reason - its entries are what the
+            // read is for.
             self.fill_targets(&mut state);
             // The status `run` worked out (a missing or broken config, a refused
             // hotkey) goes up as it stands; only a clean start shows "reading".
@@ -1036,9 +1039,11 @@ impl App {
 
         // The IOAVService backend names panels properly, but a Mac docked to two
         // identical displays lands in the same place Windows does every day: no
-        // pattern tells the panels apart, so a saved name is worth nothing here
-        // and `None` is the mode that works - `ddc::find_monitor` asks each panel
-        // for Input Select and drives the one that answers.
+        // pattern tells the panels apart, so a saved name is worth nothing here and
+        // `None` is all there is to save. `ddc::find_monitor` then drives the one
+        // panel that answers - and refuses the desk when more than one does, because
+        // picking a panel the user has not chosen is the one thing this app must
+        // never do.
         let nameable = state.displays.iter().any(|d| d.pattern.is_some());
         if !nameable {
             state.cfg.monitor = None;
@@ -1109,14 +1114,28 @@ impl App {
         }
 
         let target = state.cfg.target_input;
+        // Only what this panel declared, and nothing else. A capability read that
+        // failed, or a string with no `60(...)`, leaves the list empty rather than
+        // filled with every MCCS input value: such a list is a claim about a monitor
+        // this app failed to ask, and on macOS the read fails outright, so it would
+        // be 27 numbers offered for a panel with four real ones. The field is
+        // editable and Save takes any number in it, so the value off the panel's own
+        // OSD is still one keystroke away, and the placeholder spells out the form.
         let mut values: Vec<u16> = state.targets.values.iter().map(|v| *v as u16).collect();
-        // A panel whose capability string declares no inputs gets the MCCS value
-        // range, so the common ports are still one click away. That list is every
-        // input of every panel, a shortcut and not a claim about this one; the
-        // field is editable too, so unlike a popup it is no ceiling - anything
-        // else the panel answers to can still be typed in.
+
+        let Some(combo) = self.ivars().targets.get() else {
+            return;
+        };
+        // The items and the field's text go together: this clears the selection, and
+        // clearing the text with it is what leaves the placeholder visible instead of
+        // a number from the last read sitting in the field unchosen.
+        combo.removeAllItems();
         if values.is_empty() {
-            values = vesa::standard_inputs().into_iter().map(u16::from).collect();
+            // The map has to be emptied with the list: Save resolves a selected index
+            // against it, and a stale entry would answer for an item that is gone.
+            *self.ivars().target_values.borrow_mut() = values;
+            combo.setStringValue(&ns_str(""));
+            return;
         }
         // The saved value stays pickable even when the monitor does not list it,
         // or opening the window would look like it had been changed. `0` is the
@@ -1126,14 +1145,10 @@ impl App {
             values.push(target);
         }
 
-        let Some(combo) = self.ivars().targets.get() else {
-            return;
-        };
         // The list and the value map are replaced together, and the map is stored
         // before the items are added: Save reads the selected index against it, so
         // the two must never be a rebuild apart.
         *self.ivars().target_values.borrow_mut() = values.clone();
-        combo.removeAllItems();
         for value in &values {
             // SAFETY: `addItemWithObjectValue:` retains the string it is given and
             // only ever reads it as the item's text; the combo owns its items from
@@ -1262,7 +1277,7 @@ impl App {
                 match self.ivars().target_values.borrow().get(index as usize) {
                     Some(value) => *value,
                     None => {
-                        self.say(&mut state, "target input: 17, or 0x11");
+                        self.say(&mut state, format!("target input: {}", vesa::TYPED_HINT));
                         return;
                     }
                 }
@@ -1514,7 +1529,7 @@ fn combo_box(mtm: MainThreadMarker) -> Retained<NSComboBox> {
     // Long input lists (a KVM reports a dozen) get a scroll view instead of a
     // window-taller menu; 10 is what fits the space the row has.
     combo.setNumberOfVisibleItems(10);
-    combo.setPlaceholderString(Some(&ns_str("17, or 0x11")));
+    combo.setPlaceholderString(Some(&ns_str(vesa::TYPED_HINT)));
     combo.setToolTip(Some(&ns_str(
         "Pick from the list, or type the number the monitor's OSD shows. Decimal or 0x.",
     )));
@@ -1999,9 +2014,12 @@ pub fn run() -> Result<()> {
         show = true;
     }
     let saved_cfg = cfg.clone();
-    if status.is_empty() {
-        log(&format!("monswitch running; hotkey = {}", cfg.hotkey));
-    }
+    // Unconditional, and after the registration so the line says what the app
+    // actually came up as: an empty status is a healthy start, anything else is the
+    // reason the key does nothing, and `apply` has already logged the combo it took
+    // or the one it refused. A start whose failure never reached the window has this
+    // line as its only record.
+    log(&format!("starting: {status}"));
 
     let state = State {
         hotkeys,

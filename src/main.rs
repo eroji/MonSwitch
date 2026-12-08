@@ -23,21 +23,46 @@ use monswitch::config::{self, Config};
 use monswitch::vesa;
 use std::{fs, io::Write};
 
+/// One line of the log: stdout, then the config directory's `monswitch.log`, then
+/// the same file name under the system's temp directory.
+///
+/// The tray app has no console and opens no window of its own, so this file is the
+/// only place a failure still exists afterwards, and failures are why anyone reads
+/// it: a hotkey another app already holds, a panel that stopped answering. A config
+/// directory that cannot be written - read-only, full, one whose parent the OS has
+/// not made yet - must not be able to take the record with it, so the temp directory
+/// is the fallback and the line says it landed there. Both failing ends it: there is
+/// nowhere left to say so, and a logging call that returns an error is a crash in the
+/// middle of a switch nobody asked for.
 fn log(msg: &str) {
     println!("{msg}");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{ts}] {msg}");
     let dir = config::config_dir();
     let _ = fs::create_dir_all(&dir);
-    if let Ok(mut f) = fs::OpenOptions::new()
+    if append_log(&dir.join("monswitch.log"), &line).is_ok() {
+        return;
+    }
+    // Naming the directory that refused it is the useful half: the symptom is a log
+    // file that never appears, and this is the only place that says why.
+    let fallback = std::env::temp_dir().join("monswitch.log");
+    let _ = append_log(
+        &fallback,
+        &format!("{line} (logged here because {} refused it)", dir.display()),
+    );
+}
+
+/// Append one line, creating the file when it is missing. The caller decides what a
+/// failure means, so nothing here prints or retries.
+fn append_log(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("monswitch.log"))
-    {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = writeln!(f, "[{ts}] {msg}");
-    }
+        .open(path)?;
+    writeln!(file, "{line}")
 }
 
 /// The config, or the message the CLI prints when there is nothing usable yet.

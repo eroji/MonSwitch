@@ -10,7 +10,7 @@ use crate::log;
 use anyhow::{Context, Result, anyhow, bail};
 use ddc_hi::{Ddc, Display};
 use monswitch::caps;
-use monswitch::config::Config;
+use monswitch::config::{self, Config};
 use std::{thread, time::Duration};
 
 /// MCCS VCP code for "Input Select".
@@ -21,11 +21,25 @@ pub const INPUT_SELECT: u8 = 0x60;
 /// works on its own ends up ignored.
 const WRITE_GAP: Duration = Duration::from_millis(50);
 
+/// How long a saved `monitor =` pattern has to be.
+///
+/// `unique_pattern` takes the shortest substring of a panel's name that no other
+/// panel matches, and against a second entry reading "generic pnp monitor" that
+/// search used to land on a single character: an ASUS PG32UCWM became
+/// `monitor = "3"`, because no other panel's name contains a 3. It works, it is
+/// what the config file then holds forever, and nobody reading it back has any way
+/// to tell which panel it names. Three characters is still short and is at least a
+/// prefix of a real name (`PG3`), so the floor is where the abbreviation stops
+/// looking like a typo.
+const PATTERN_FLOOR: usize = 3;
+
 /// What the monitor combo shows for `monitor = None`: monswitch drives whichever
-/// panel the config names or, when nothing is named, whichever one answers. The
-/// WinAPI backend gives every panel on a Windows desk the same name, so what tells
-/// them apart is the `model(...)` each one publishes in its own capability string -
-/// and a desk of panels that publish none has this entry as its only honest choice.
+/// panel the config names or, when nothing is named, the one panel that answers. Two
+/// panels that both answer is an error, not a guess, so this entry is a promise that
+/// the app will not pick a panel the user has not chosen. The WinAPI backend gives
+/// every panel on a Windows desk the same name, so what tells them apart is the
+/// `model(...)` each one publishes in its own capability string - and a desk of
+/// panels that publish none has this entry as its only honest choice.
 pub const AUTO_LABEL: &str = "auto (DDC monitor)";
 
 /// One monitor a settings window can offer in its combo box.
@@ -34,9 +48,9 @@ pub struct DisplayEntry {
     /// What the user reads: the panel's own model name and the DDC id.
     pub label: String,
     /// The value to store in `monitor`: the shortest part of the panel's names no
-    /// other panel answers to, or the id when the names can. `None` when
-    /// nothing tells the panels apart, which is the same as leaving `monitor`
-    /// unset and lets [`find_monitor`] pick by probing.
+    /// other panel answers to, at least three characters of it, or the id when the
+    /// names can. `None` when nothing tells the panels apart, which is the same as
+    /// leaving `monitor` unset and lets [`find_monitor`] pick by probing.
     pub pattern: Option<String>,
 }
 
@@ -46,7 +60,8 @@ pub struct Targets {
     /// VCP 0x60 as it reads right now, `None` when the monitor will not say.
     pub current: Option<u16>,
     /// The input values the capability string declares. Empty when it declares
-    /// none or the read failed, which sends the UI to `vesa::standard_inputs()`.
+    /// none or the read failed, which leaves the UI's target control with no items
+    /// rather than a list invented for it.
     pub values: Vec<u8>,
 }
 
@@ -147,8 +162,10 @@ fn haystacks(d: &Display, panel: Option<&Panel>) -> Vec<String> {
 /// 1. a pattern matching one of the panel's names, the name in its capability
 ///    string included;
 /// 2. the only panel on the desk;
-/// 3. the first panel whose capability string declares an input list;
-/// 4. the first panel that answers a VCP 0x60 read;
+/// 3. the one panel whose capability string declares an input list, or an error
+///    when more than one does;
+/// 4. with none declared, the one panel that answers a VCP 0x60 read, or an error
+///    when more than one does;
 /// 5. an error listing them all.
 ///
 /// Steps 3 and 4 are what makes this work on a Windows desk where nothing is
@@ -156,13 +173,19 @@ fn haystacks(d: &Display, panel: Option<&Panel>) -> Vec<String> {
 /// PnP Monitor" with no model and a name the user typed or read off the OSD
 /// (`monitor = "PG32UCWM"`) matches none of the fields `ddc-hi` fills in - which is
 /// why step 1 also reads the capability string: the panel publishes its name there
-/// itself, and that read is what tells the two apart. Step 3 exists because two
-/// identical-looking panels are normal on Windows and the ASUS answers a read just
-/// like the LG does while only one of them is on the desk: a panel that goes to the
-/// trouble of listing its inputs is one this app is for, which is a stronger claim
-/// than not timing out on one VCP code. The cost is one capability read per
-/// candidate, on a caller's worker thread; a panel that has stopped answering costs
-/// its usual timeout and then loses.
+/// itself, and that read is what tells the two apart. The cost is one capability
+/// read per candidate, on a caller's worker thread; a panel that has stopped
+/// answering costs its usual timeout and then loses.
+///
+/// Both steps refuse to pick when more than one panel qualifies, and that refusal
+/// is the point of this function. Two panels that both answer is the normal state
+/// of a two-monitor desk, not a pathological one: enumerate gives them in whatever
+/// order the backend walked, both take a VCP write, and a write to the panel the
+/// user was not looking at returns `Ok` and changes nothing they can see. Every
+/// other failure this app has announces itself; that one reports success. So an
+/// ambiguous desk is an error naming the panels it could not choose between and
+/// saying what to set, and the user chooses once instead of finding out from a
+/// screen that went black on the wrong machine.
 ///
 /// The returned [`Panel`] is what the chosen panel's capability string said, or an
 /// empty one when it was picked without reading (steps 1 and 2), so a caller that
@@ -212,17 +235,48 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
         ));
     }
 
-    // Step 3, then step 4. The VCP read is only tried when no panel declared its
-    // inputs, because it distinguishes nothing that step 3 already settled and a
-    // dead panel answers it only after its timeout.
-    let mut chosen = panels
+    // Step 3. A panel that goes to the trouble of listing its inputs is one this
+    // app is for, which is a stronger claim than not timing out on one VCP code.
+    let declared: Vec<usize> = panels
         .iter()
-        .position(|panel| panel.as_ref().is_some_and(|read| !read.values.is_empty()));
-    if chosen.is_none() {
-        chosen = displays
-            .iter_mut()
-            .position(|d| d.handle.get_vcp_feature(INPUT_SELECT).is_ok());
+        .enumerate()
+        .filter(|(_, panel)| panel.as_ref().is_some_and(|read| !read.values.is_empty()))
+        .map(|(n, _)| n)
+        .collect();
+    if declared.len() > 1 {
+        return Err(ambiguous(
+            "declares an input list",
+            &declared,
+            &displays,
+            &panels,
+            pattern,
+        ));
     }
+
+    // Step 4, and only with nothing declared: it distinguishes nothing that step 3
+    // already settled, and a dead panel answers it only after its timeout.
+    let chosen = match declared.first() {
+        Some(idx) => Some(*idx),
+        None => {
+            // Every candidate is asked rather than stopping at the first that says
+            // yes, because "more than one answered" is the answer needed here.
+            let answering: Vec<usize> = displays
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(n, d)| d.handle.get_vcp_feature(INPUT_SELECT).ok().map(|_| n))
+                .collect();
+            if answering.len() > 1 {
+                return Err(ambiguous(
+                    "answers input select",
+                    &answering,
+                    &displays,
+                    &panels,
+                    pattern,
+                ));
+            }
+            answering.first().copied()
+        }
+    };
     if let Some(idx) = chosen {
         return Ok((
             displays.swap_remove(idx),
@@ -241,6 +295,62 @@ pub fn find_monitor(pattern: Option<&str>) -> Result<(Display, Panel)> {
         "several monitors found, none matched {needle:?}, none declared an input list and none answered input select:\n  {}",
         list.join("\n  ")
     ))
+}
+
+/// The name a user recognises for one panel: what it calls itself in its capability
+/// string, what the backend read for it, and only then the id, which is what the
+/// two panels have most chance of sharing.
+fn panel_name(d: &Display, panel: Option<&Panel>) -> String {
+    caps_model(panel)
+        .map(str::to_string)
+        .or_else(|| d.info.model_name.clone())
+        .unwrap_or_else(|| d.info.id.clone())
+}
+
+/// The error for a desk where several panels claim to be the one this app is for.
+///
+/// Naming them is the whole message: the user has to see which ones the app could
+/// not tell apart, and the fix is one line in the config or one click in the
+/// settings window, either of which is written down here rather than left to be
+/// found. `claim` is what they all did - declared an input list, or answered input
+/// select - so the sentence says which question the desk failed to answer.
+///
+/// A panel that publishes no name is called "Generic PnP Monitor" by the WinAPI
+/// backend, so two of them produce the same word twice and the message says nothing.
+/// When the names are not all distinct the id goes on the end of each, which is the
+/// only other thing that separates them.
+fn ambiguous(
+    claim: &str,
+    candidates: &[usize],
+    displays: &[Display],
+    panels: &[Option<Panel>],
+    pattern: Option<&str>,
+) -> anyhow::Error {
+    let names: Vec<String> = candidates
+        .iter()
+        .map(|n| panel_name(&displays[*n], panels[*n].as_ref()))
+        .collect();
+    let shared = (0..names.len()).any(|a| (a + 1..names.len()).any(|b| names[a] == names[b]));
+    let named: Vec<String> = if shared {
+        candidates
+            .iter()
+            .map(|n| base_label(&displays[*n], caps_model(panels[*n].as_ref())))
+            .collect()
+    } else {
+        names
+    };
+    let asked = match pattern {
+        Some(name) => format!("`monitor = \"{name}\"` names none of them. "),
+        None => String::new(),
+    };
+    anyhow!(
+        "more than one monitor {claim}: {}\n\
+         {asked}monswitch will not guess which one to write to: a switch on the wrong \
+         panel reports success and changes nothing you can see. Set `monitor` in {} to \
+         one of these names, or pick it in the settings window.",
+        named.join(", "),
+        config::config_path().display(),
+    )
 }
 
 /// Every connected monitor, for a combo box.
@@ -307,7 +417,8 @@ fn base_label(d: &Display, caps_model: Option<&str>) -> String {
 
 /// The shortest substring of this monitor's names that no other monitor matches,
 /// so the saved `monitor =` stays short but still points at the right panel when a
-/// second one appears; the id when there are no names.
+/// second one appears; the id when there are no names. Never shorter than
+/// [`PATTERN_FLOOR`].
 ///
 /// The capability string's `model(...)` is the first name tried and the best one:
 /// on Windows it is the only one, and [`find_monitor`] re-matches against that same
@@ -342,20 +453,32 @@ fn unique_pattern(
         // One panel on the desk, so any name is unique and the whole of the best one
         // reads better in a config file than its shortest prefix.
         return names
-            .into_iter()
+            .iter()
             .flatten()
             .next()
+            .cloned()
             .or_else(|| Some(displays[monitor].info.id.clone()));
     }
 
-    for name in names.into_iter().flatten() {
-        if let Some(needle) = shortest_unique(&name, &others) {
+    for name in names.iter().flatten() {
+        if let Some(needle) = shortest_unique(name, &others) {
             return Some(needle);
         }
     }
 
-    // Nothing the names offer is unique; the id is the last word, and when another
-    // panel shares it too there is no pattern left to save.
+    // Nothing the names offer is unique at the floor or longer. What is left is the
+    // whole of a name - the most a user can read back and recognise - and then the
+    // id. Both are only worth saving when no other panel matches them: the whole name
+    // failed the test above only in the case where it is shorter than the floor, and
+    // a whole name two panels share is the coin toss this function exists to refuse.
+    for name in names.iter().flatten() {
+        if !others.iter().any(|h| h.contains(&name.to_lowercase())) {
+            return Some(name.clone());
+        }
+    }
+
+    // The id is the last word, and when another panel shares it too there is no
+    // pattern left to save.
     let id = displays[monitor].info.id.clone();
     if others.iter().any(|h| h.contains(&id.to_lowercase())) {
         None
@@ -365,15 +488,28 @@ fn unique_pattern(
 }
 
 /// The shortest substring of `name` that appears in none of `others`, which are
-/// already lowercased. Shortest first, then leftmost.
+/// already lowercased, is at least [`PATTERN_FLOOR`] characters long and holds no
+/// whitespace. Shortest first, then leftmost. `None` when the name is shorter than
+/// the floor or every substring that fits appears in another panel too.
 ///
 /// Walked in `char`s rather than bytes: names come off the wire and a non-ASCII one
 /// must not panic on a slice.
 fn shortest_unique(name: &str, others: &[String]) -> Option<String> {
     let chars: Vec<char> = name.chars().collect();
-    for len in 1..=chars.len() {
+    if chars.len() < PATTERN_FLOOR {
+        return None;
+    }
+    for len in PATTERN_FLOOR..=chars.len() {
         for start in 0..=chars.len() - len {
             let needle: String = chars[start..start + len].iter().collect();
+            // A needle holding a space is a name cut in half: `monitor = "LG "` is
+            // `monitor = "LG"` to whoever reads the file, with the difference between
+            // them invisible, and a value that cannot be seen cannot be checked or
+            // retyped. Nothing unique inside one word is what sends `unique_pattern`
+            // to the whole name, which is always readable.
+            if needle.contains(char::is_whitespace) {
+                continue;
+            }
             if others.iter().any(|h| h.contains(&needle.to_lowercase())) {
                 continue;
             }
@@ -387,9 +523,9 @@ fn shortest_unique(name: &str, others: &[String]) -> Option<String> {
 ///
 /// Both reads are soft. A panel with no Input Select, or one whose capability
 /// string the transport truncates, is a normal monitor, not a failed request:
-/// `values` stays empty, which sends the UI to its own fallback list, `current`
-/// becomes `None`, which the UI shows as unknown rather than a guessed value,
-/// and the log says what could not be read.
+/// `values` stays empty, which leaves the UI's target control with no items to
+/// offer, `current` becomes `None`, which the UI shows as unknown rather than a
+/// guessed value, and the log says what could not be read.
 pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
     let (mut mon, panel) = find_monitor(monitor)?;
 

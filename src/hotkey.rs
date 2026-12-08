@@ -144,6 +144,12 @@ impl HotkeyController {
                 Ok(())
             }
             Err(e) => {
+                // A refusal has to leave a record: another app holding the combo
+                // leaves this one running, looking fine and doing nothing when the
+                // key is pressed, and the window is closed long before that is
+                // noticed. `run` puts the same failure in its startup line; this one
+                // names the combo and the reason the OS gave.
+                log(&format!("hotkey {spec:?} refused: {e}"));
                 // Put back what was working before reporting the failure.
                 if let Some(previous) = previous
                     && self.manager.register(previous).is_ok()

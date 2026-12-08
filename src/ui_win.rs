@@ -44,7 +44,8 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, BST_UNCHECKED, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    BST_CHECKED, BST_UNCHECKED, CB_SETCUEBANNER, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24,
@@ -225,13 +226,28 @@ impl App {
         );
         self.fill_advanced(dialog);
         self.fill_hotkey(dialog);
+        // The target field's hint, for the case `fill_targets` cannot fill a list:
+        // a panel whose capability string could not be read gets an empty field, and
+        // an empty field has to say what shape the answer takes. `TRUE` keeps it
+        // visible while the field has the focus, so the hint is still there when the
+        // user clicks into it to type, and it goes the moment there is text.
+        let hint = wide(vesa::TYPED_HINT);
+        SendDlgItemMessageW(
+            dialog,
+            IDC_TARGET,
+            CB_SETCUEBANNER,
+            TRUE as WPARAM,
+            hint.as_ptr() as LPARAM,
+        );
         // What the OS says, not what the config says: the box reflects
         // `HKCU\...\Run`, and Save is what changes it.
         fill_autostart(dialog);
-        // The config's own target goes up first: until the read answers the field
-        // shows what is on disk rather than nothing, and a monitor that never
-        // answers leaves a usable dialog behind. The monitor combo is left empty
-        // on purpose - its entries are what the read is for.
+        // Nothing is shown for the target yet: with no read in hand there is no list
+        // to fill and no number this app can claim about the panel, so the field is
+        // empty and carries its hint, and the current input says unknown. A monitor
+        // that never answers leaves exactly that behind, which is the dialog admitting
+        // it did not read anything. The monitor combo is left empty on purpose for the
+        // same reason - its entries are what the read is for.
         self.fill_targets(dialog);
         if self.status.is_empty() {
             self.say(dialog, READING);
@@ -248,10 +264,11 @@ impl App {
             .retain(|d| d.label != ddc::AUTO_LABEL && !d.label.ends_with(" (not connected)"));
 
         // Nothing on this machine has a unique name (the WinAPI backend reports
-        // every panel as "Generic PnP Monitor"), so a saved name is worth nothing
-        // here and `None` is the mode that works: `ddc::find_monitor` asks each
-        // panel for Input Select and drives the one that answers. Show and save
-        // that, rather than a name from a machine this is not.
+        // every panel as "Generic PnP Monitor") and no id tells them apart either,
+        // so a saved pattern is worth nothing here and `None` is all there is to
+        // save. `ddc::find_monitor` then drives the one panel that answers - and
+        // refuses the desk when more than one does, because picking a panel the user
+        // has not chosen is the one thing this app must never do.
         let nameable = self.displays.iter().any(|d| d.pattern.is_some());
         if !nameable {
             self.cfg.monitor = None;
@@ -324,14 +341,20 @@ impl App {
         SetDlgItemTextW(dialog, IDC_CURRENT, current.as_ptr());
 
         let target = self.cfg.target_input;
+        // Only what this panel declared, and nothing else. A capability read that
+        // failed, or a string that declares no `60(...)`, leaves the list empty: a
+        // list of every MCCS input is a claim about a monitor this app failed to
+        // ask, and a wrong list on a dropdown is worse than an empty field. The
+        // field is editable and Save takes any number in it, so the value off the
+        // panel's own OSD is still one keystroke away, and the cue banner set in
+        // `init` spells out the form.
         let mut items: Vec<u16> = self.targets.values.iter().map(|v| *v as u16).collect();
-        // No capability string, or a read that came back cut off: offer every MCCS
-        // input value. That list is a superset - a shortcut to type from, not a
-        // claim about this panel - and the field is editable, so the real answer is
-        // always the number the monitor's own OSD shows. The monitor's own list
-        // above wins whenever it has one.
+        // `CB_RESETCONTENT` clears the items and the field's text together, so a
+        // panel that no longer declares inputs cannot leave last read's number in
+        // the edit looking like something the user picked.
+        SendDlgItemMessageW(dialog, IDC_TARGET, CB_RESETCONTENT, 0, 0);
         if items.is_empty() {
-            items = vesa::standard_inputs().into_iter().map(u16::from).collect();
+            return;
         }
         // The saved value stays pickable even when the monitor does not list it,
         // or opening the dialog would look like it had been changed. `0` is the
@@ -340,7 +363,6 @@ impl App {
         if target != 0 && !items.contains(&target) {
             items.push(target);
         }
-        SendDlgItemMessageW(dialog, IDC_TARGET, CB_RESETCONTENT, 0, 0);
         for (idx, value) in items.iter().enumerate() {
             let label = wide(&vesa::describe(*value));
             SendDlgItemMessageW(
@@ -440,6 +462,12 @@ pub fn run() -> Result<()> {
             status = e.to_string();
             show = true;
         }
+        // Unconditional, and after the registration so the line says what the app
+        // actually came up as: an empty status is a healthy start, anything else is
+        // the reason the key does nothing, and `apply` has already logged the combo
+        // it took or the one it refused. Without this a start that went wrong in a
+        // way the window never showed leaves no trace at all.
+        log(&format!("starting: {status}"));
         let saved_cfg = cfg.clone();
 
         let app = Box::into_raw(Box::new(App {
@@ -731,7 +759,7 @@ unsafe fn save(dialog: HWND, app: &mut App) {
         }
         Some(value) => value,
         None => {
-            app.say(dialog, "target input: 17, or 0x11");
+            app.say(dialog, format!("target input: {}", vesa::TYPED_HINT));
             return;
         }
     };
