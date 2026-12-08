@@ -4,7 +4,11 @@
 //! on-disk key order, one atomic write path.
 
 use serde::Deserialize;
-use std::{fs, path::PathBuf};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+};
 
 const TEMPLATE: &str = r#"# monswitch config
 #
@@ -145,29 +149,71 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
 
-    fs::write(&tmp, toml_text(cfg))?;
+    // Written and flushed by hand rather than with fs::write: the rename is what
+    // makes the swap atomic for readers, the fsync is what makes the new contents
+    // survive a power cut. Without sync_all a crash after the rename can leave
+    // config.toml pointing at data that never reached the disk.
+    let mut file = File::create(&tmp)?;
+    file.write_all(toml_text(cfg).as_bytes())?;
+    file.sync_all()?;
+    // Close the handle before the rename: Windows refuses to move a file that is
+    // still open without FILE_SHARE_DELETE.
+    drop(file);
     // Replaces an existing file on both Unix and Windows.
     fs::rename(&tmp, &path)?;
     Ok(())
 }
 
-/// Render `cfg` as TOML. Hand-written rather than derived so the key order
-/// matches [`template`] and `pre_writes` stays an array-of-tables: the compact
-/// `0xE7=0x01` form is a UI field, not the file format.
+/// Render `cfg` as TOML in [`template`]'s own layout: comment and blank lines
+/// are copied through, each `key = value` line is replaced by the live value,
+/// and the commented-out example table is replaced by real tables when there
+/// are entries. `TEMPLATE` is the only place the explanatory wording lives, so
+/// the file a UI saves and the file the CLI writes cannot drift apart, and a
+/// hand-edited config stays readable after a save. Key names in the template
+/// have to keep matching the schema: an unknown one is written through as-is
+/// and `deny_unknown_fields` rejects it, which the tests catch.
 fn toml_text(cfg: &Config) -> String {
     let mut out = String::new();
-    out.push_str(&format!("hotkey = {}\n", quoted(&cfg.hotkey)));
-    out.push_str(&format!("target_input = 0x{:02X}\n", cfg.target_input));
-    // Left out entirely when unset; the schema defaults it to `None`.
-    if let Some(monitor) = &cfg.monitor {
-        out.push_str(&format!("monitor = {}\n", quoted(monitor)));
-    }
-    out.push_str(&format!("delay_ms = {}\n", cfg.delay_ms));
-    for w in &cfg.pre_writes {
-        out.push_str(&format!(
-            "\n[[pre_writes]]\ncode = 0x{:02X}\nvalue = 0x{:02X}\n",
-            w.code, w.value
-        ));
+    // Set while the example table's lines are being dropped in favour of real
+    // ones; the explanatory comment above it always stays.
+    let mut skipping_example = false;
+    for line in TEMPLATE.lines() {
+        if line.starts_with("# [[pre_writes]]") {
+            skipping_example = !cfg.pre_writes.is_empty();
+            if skipping_example {
+                for (n, w) in cfg.pre_writes.iter().enumerate() {
+                    // Blank line between tables, none before the first: the
+                    // template's own spacing already sits above it.
+                    if n > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!(
+                        "[[pre_writes]]\ncode = 0x{:02X}\nvalue = 0x{:02X}\n",
+                        w.code, w.value
+                    ));
+                }
+                continue;
+            }
+        }
+        if skipping_example && (line.starts_with("# code =") || line.starts_with("# value =")) {
+            continue;
+        }
+        match line.split_once(" = ") {
+            Some(("hotkey", _)) => out.push_str(&format!("hotkey = {}\n", quoted(&cfg.hotkey))),
+            Some(("target_input", _)) => {
+                out.push_str(&format!("target_input = 0x{:02X}\n", cfg.target_input));
+            }
+            // Left out entirely when unset; the schema defaults it to `None`.
+            // Its comment stays, so the key is still documented.
+            Some(("monitor", _)) => {
+                if let Some(monitor) = &cfg.monitor {
+                    out.push_str(&format!("monitor = {}\n", quoted(monitor)));
+                }
+            }
+            Some(("delay_ms", _)) => out.push_str(&format!("delay_ms = {}\n", cfg.delay_ms)),
+            // Comments, blanks and anything else in the layout: unchanged.
+            _ => out.push_str(&format!("{line}\n")),
+        }
     }
     out
 }
@@ -287,10 +333,13 @@ mod tests {
         save(&cfg).unwrap();
 
         let text = fs::read_to_string(config_path()).unwrap();
+        // Match the assignment, not the bare word: the template's comments are in
+        // the file too and their prose mentions monitors and keys by name.
         let at: Vec<usize> = ["hotkey", "target_input", "monitor", "delay_ms"]
             .iter()
             .map(|key| {
-                text.find(key)
+                let needle = format!("{key} = ");
+                text.find(needle.as_str())
                     .unwrap_or_else(|| panic!("no {key} in:\n{text}"))
             })
             .collect();
@@ -333,6 +382,46 @@ mod tests {
                 ..Default::default()
             })
         );
+    }
+
+    #[test]
+    fn saved_file_keeps_the_template_comments() {
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        set_config_path(&dir.path().join("config.toml"));
+        save(&Config {
+            hotkey: "ctrl+alt+KeyM".into(),
+            target_input: 0x1A,
+            monitor: None,
+            delay_ms: 250,
+            pre_writes: vec![VcpWrite {
+                code: 0xE7,
+                value: 1,
+            }],
+        })
+        .unwrap();
+
+        let text = fs::read_to_string(config_path()).unwrap();
+        for comment in [
+            "# Key combo that switches the monitor away from THIS computer.",
+            "# Input Select (VCP 0x60) value of the OTHER computer's input.",
+            "# Substring matched against the monitor's name/ID. If nothing matches and",
+            "# Wait this long after the hotkey is released",
+            "# Optional extra VCP writes sent BEFORE the input change",
+        ] {
+            assert!(text.contains(comment), "comment stripped:\n{text}");
+        }
+        // The live values, the real table, and no empty `monitor` key.
+        assert!(
+            text.contains("[[pre_writes]]\ncode = 0xE7\nvalue = 0x01\n"),
+            "no pre_writes table:\n{text}"
+        );
+        assert!(
+            !text.contains("monitor ="),
+            "monitor written as None:\n{text}"
+        );
+        // Only the values ever differ: a default Config saves as the template.
+        assert_eq!(toml_text(&Config::default()), template());
     }
 
     #[test]
