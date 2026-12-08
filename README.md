@@ -20,9 +20,9 @@ CI builds wrap it in `Monswitch.app` (that is where macOS takes the icon from); 
 
 Prebuilt macOS (Apple Silicon) binaries come from the `build:macos` job in the
 GitLab pipeline: push a `v*` tag, or run a pipeline from the web UI, then
-download the `Monswitch.app` artifact from the pipeline page. Windows binaries
-need a Windows runner; until there is one, build on Windows with
-`cargo build --release`.
+download the `Monswitch.app` artifact from the pipeline page. The Windows
+`monswitch.exe` is cross-compiled by the `build:windows` job on the shared
+Docker runner (mingw-w64, no Windows machine involved).
 
 A bundle downloaded from CI is quarantined by Gatekeeper; clear the flag before
 first launch with `xattr -dr com.apple.quarantine /Applications/Monswitch.app`

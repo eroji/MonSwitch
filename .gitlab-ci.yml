@@ -1,15 +1,23 @@
-# monswitch pipeline: build the macOS (Apple Silicon) binary on the Mac Studio.
+# monswitch pipeline
+#
+# build:macos    runs on the Mac Studio (shell executor, tag `macos`, Apple
+#                Silicon). Builds the binary, wraps it in Monswitch.app with the
+#                icon from icon-macos-1024.png, ad-hoc signs the bundle.
+# build:windows  cross-compiles monswitch.exe on the shared Docker runner with
+#                mingw-w64. No Windows host is involved: the GNU target links
+#                against mingw's Win32 import libraries and the .exe runs on
+#                Windows 10+ like any other. MSVC would need a Windows machine
+#                or cargo-xwin; nothing here depends on MSVC-only tooling.
 #
 # Release-only, like the rest of the group: a vMAJOR.MINOR.PATCH tag is the only
 # push that builds. "Run pipeline" from the web UI also builds, so the pipeline
 # can be tested without tagging:
 #
-#   git tag v0.1.0 && git push origin v0.1.0
+#   git tag v0.1.2 && git push origin v0.1.2
 #
-# Download the binary from Build > Pipelines > the pipeline > build:macos >
-# Browse artifacts.
+# Download the artifacts from Build > Pipelines > the pipeline.
 #
-# Runner, once on the Mac Studio (shell executor, tag `macos`):
+# Mac Studio runner, once (shell executor, tag `macos`):
 #   brew install gitlab-runner
 #   sudo gitlab-runner register --non-interactive \
 #     --url https://gitlab.dotslash.io/ \
@@ -21,8 +29,9 @@
 # Register with sudo: the installed service reads /etc/gitlab-runner/config.toml,
 # not the registering user's ~/.gitlab-runner/config.toml.
 #
-# A shell runner inherits almost no environment, so the job sources rustup's env
-# itself. The runner user needs rustup and the Xcode command line tools.
+# The runner user needs rustup and the Xcode command line tools. A shell runner
+# inherits almost no environment, so the job locates cargo itself instead of
+# assuming ~/.cargo/env exists.
 
 workflow:
   rules:
@@ -44,9 +53,21 @@ build:macos:
       - README.md
     expire_in: 1 year
   script:
-    # rustup installs into ~/.cargo and a shell runner's environment has none of
-    # it; source the env file rather than assuming PATH.
-    - . "$HOME/.cargo/env"
+    # The shell executor hands over a bare environment. rustup installs per user
+    # into ~/.cargo/bin, Homebrew puts tools in /opt/homebrew/bin (arm64) or
+    # /usr/local/bin (Intel), and a root-run runner has HOME=/var/root. Probe all
+    # of them, then say exactly who is missing cargo instead of dying on a
+    # missing file.
+    - |
+      for d in "$HOME/.cargo/bin" /opt/homebrew/bin /usr/local/bin; do
+        if [ -d "$d" ]; then PATH="$d:$PATH"; fi
+      done
+      export PATH
+      if ! command -v cargo >/dev/null; then
+        echo "cargo not found for user '$(id -un)' (HOME=$HOME); install rustup for the runner user"
+        exit 1
+      fi
+    - cargo --version && rustc --version
     - cargo build --release --locked
     # Fail loudly on a non-Apple-Silicon runner: IOAVService, which the macOS DDC
     # backend uses, only exists on arm64.
@@ -98,3 +119,26 @@ build:macos:
     # outer container unsigned.
     - codesign --force --sign - "$APP"
     - codesign --verify --verbose=2 "$APP"
+
+# The shared Docker runner has no tags, so this job has none: it must never be
+# picked up by the Mac Studio runner (which is tagged) and vice versa.
+build:windows:
+  stage: build
+  image: rust:1-slim
+  interruptible: true
+  artifacts:
+    name: "monswitch-$CI_COMMIT_REF_SLUG-windows-x64"
+    paths:
+      - dist/monswitch.exe
+      - README.md
+    expire_in: 1 year
+  script:
+    # mingw-w64 supplies the linker and the Win32 import libraries the DDC
+    # backend (SetupAPI, DXVA2) and the console attach call link against.
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 >/dev/null
+    - rustup target add x86_64-pc-windows-gnu
+    - cargo build --release --locked --target x86_64-pc-windows-gnu
+    - file target/x86_64-pc-windows-gnu/release/monswitch.exe
+    - mkdir -p dist
+    - cp target/x86_64-pc-windows-gnu/release/monswitch.exe dist/
