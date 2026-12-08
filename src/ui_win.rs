@@ -1702,8 +1702,12 @@ unsafe fn job_done(app: &mut App, dialog: HWND) -> Option<String> {
                 mark_monitors(dialog, COULD_NOT_READ);
             }
             JobResult::Targets(Err(e)) => {
+                // The panel did not answer, not that it declared nothing: log it
+                // and leave the control usable with the saved number, the same
+                // three states the macOS window has. A modal here would interrupt
+                // someone who only opened the window to change the hotkey.
                 log(&format!("could not read the monitor: {e}"));
-                mark_targets(dialog, COULD_NOT_READ);
+                app.fill_targets(dialog);
             }
             JobResult::Applied(Err(e)) => problem = Some(format!("switch failed: {e}")),
         }
