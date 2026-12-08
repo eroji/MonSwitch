@@ -160,7 +160,10 @@ fn main() {
                 println!("input set to 0x{v:02X} on {}", ddc::describe(&mon));
                 Ok(())
             }),
-        Some("switch") => load_config().and_then(|c| ddc::apply(&c)),
+        // `apply` answers with the panel it wrote to. The CLI's report is its exit
+        // status, and `monswitch list` is where the panel names are read, so the
+        // value is dropped here rather than printed on a stdout a script parses.
+        Some("switch") => load_config().and_then(|c| ddc::apply(&c).map(|_| ())),
         Some("config") => {
             println!("{}", config::config_path().display());
             Ok(())

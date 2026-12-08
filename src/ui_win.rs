@@ -159,8 +159,9 @@ enum JobResult {
     Targets(Result<ddc::Targets, String>),
     /// Every DDC/CI-capable monitor, for the monitor combo.
     DisplayList(Result<Vec<ddc::DisplayEntry>, String>),
-    /// "Switch now" wrote, or failed to write, the configured input.
-    Applied(Result<(), String>),
+    /// "Switch now" wrote, or failed to write, the configured input. The `Ok`
+    /// value is the panel the write landed on, in the same words `list` prints.
+    Applied(Result<String, String>),
 }
 
 /// Everything the dialog owns: one of these, boxed, reached through the pointer
@@ -324,9 +325,11 @@ impl App {
 
         let target = self.cfg.target_input;
         let mut items: Vec<u16> = self.targets.values.iter().map(|v| *v as u16).collect();
-        // No capability string, or the read failed: offer every input `vesa`
-        // names. A shortcut to type from, not a claim about this panel - the
-        // monitor's own list above always wins when it has one.
+        // No capability string, or a read that came back cut off: offer every MCCS
+        // input value. That list is a superset - a shortcut to type from, not a
+        // claim about this panel - and the field is editable, so the real answer is
+        // always the number the monitor's own OSD shows. The monitor's own list
+        // above wins whenever it has one.
         if items.is_empty() {
             items = vesa::standard_inputs().into_iter().map(u16::from).collect();
         }
@@ -712,8 +715,10 @@ unsafe fn save(dialog: HWND, app: &mut App) {
         Some(combo) => combo.spec(),
         None => app.cfg.hotkey.clone(),
     };
-    // The combo's text is either a picked item ("0x11 HDMI-1") or something typed,
-    // and the number always leads it.
+    // The combo's text is either a picked item, which is the decimal value and
+    // nothing else, or something the user typed: a decimal, or `0x` hex for the
+    // one cross-checking the OSD. Either way a value that parses is used even when
+    // it matches no item, because a panel knows inputs its capability string omits.
     let target = match control_text(dialog, IDC_TARGET)
         .split_whitespace()
         .next()
@@ -726,7 +731,7 @@ unsafe fn save(dialog: HWND, app: &mut App) {
         }
         Some(value) => value,
         None => {
-            app.say(dialog, "target input: a VCP 0x60 value, 0x11 or 17");
+            app.say(dialog, "target input: 17, or 0x11");
             return;
         }
     };
@@ -1094,10 +1099,16 @@ unsafe fn job_done(dialog: HWND, app: &mut App) {
                 app.clear_reading(dialog);
                 app.fill_targets(dialog);
             }
-            JobResult::Applied(Ok(())) => {
+            JobResult::Applied(Ok(panel)) => {
                 let value = app.saved_cfg.target_input;
                 app.say(dialog, format!("switched to {}", vesa::describe(value)));
-                log(&format!("switched to 0x{value:X}"));
+                // The panel, in the log: a status line the user has read is no use
+                // an hour later, and two identical panels otherwise log exactly the
+                // same sentence.
+                log(&format!(
+                    "switched input to {target} on {panel}",
+                    target = vesa::describe(value),
+                ));
             }
             JobResult::Targets(Err(e)) | JobResult::DisplayList(Err(e)) => {
                 app.clear_reading(dialog);

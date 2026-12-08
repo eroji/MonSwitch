@@ -142,8 +142,9 @@ enum JobResult {
     Targets(Result<ddc::Targets, String>),
     /// Every DDC/CI-capable monitor, for the monitor popup.
     DisplayList(Result<Vec<ddc::DisplayEntry>, String>),
-    /// "Switch now" wrote, or failed to write, the configured input.
-    Applied(Result<(), String>),
+    /// "Switch now" wrote, or failed to write, the configured input. The `Ok`
+    /// value is the panel the write landed on, in the same words `list` prints.
+    Applied(Result<String, String>),
 }
 
 /// Everything the window owns. One of these, in a `RefCell`, reached through the
@@ -335,10 +336,16 @@ define_class!(
                         self.clear_reading(&mut state);
                         self.fill_targets(&mut state);
                     }
-                    JobResult::Applied(Ok(())) => {
+                    JobResult::Applied(Ok(panel)) => {
                         let value = state.saved_cfg.target_input;
                         self.say(&mut state, format!("switched to {}", vesa::describe(value)));
-                        log(&format!("switched to 0x{value:X}"));
+                        // The panel, in the log, because a status line the user
+                        // has already read is no use an hour later, and because
+                        // two identical panels otherwise log the same sentence.
+                        log(&format!(
+                            "switched input to {target} on {panel}",
+                            target = vesa::describe(value),
+                        ));
                     }
                     JobResult::Targets(Err(e)) | JobResult::DisplayList(Err(e)) => {
                         self.clear_reading(&mut state);
@@ -1103,10 +1110,11 @@ impl App {
 
         let target = state.cfg.target_input;
         let mut values: Vec<u16> = state.targets.values.iter().map(|v| *v as u16).collect();
-        // A panel whose capability string declares no inputs gets the MCCS values
-        // `vesa` names, so the common ports are still one click away. The field is
-        // editable, so unlike a popup this list is a convenience and not a ceiling:
-        // anything else the panel answers to can still be typed in.
+        // A panel whose capability string declares no inputs gets the MCCS value
+        // range, so the common ports are still one click away. That list is every
+        // input of every panel, a shortcut and not a claim about this one; the
+        // field is editable too, so unlike a popup it is no ceiling - anything
+        // else the panel answers to can still be typed in.
         if values.is_empty() {
             values = vesa::standard_inputs().into_iter().map(u16::from).collect();
         }
@@ -1198,6 +1206,10 @@ impl App {
             &mut state,
             format!("switching to {}", vesa::describe(cfg.target_input)),
         );
+        // The worker writes the monitor and brings back the panel it landed on;
+        // the status line keeps saying the value the user asked for, and the panel
+        // goes to the log, which is what gets sent in when a hotkey moves the
+        // wrong screen.
         self.spawn_job(&state, move || {
             JobResult::Applied(ddc::apply(&cfg).map_err(|e| format!("{e:#}")))
         });
@@ -1226,9 +1238,11 @@ impl App {
         };
         // What is in the field wins over what is selected: the control is editable
         // precisely so a panel that does not declare its inputs can still be
-        // configured. A picked item leaves its own label there, and the number
-        // always leads a label ("0x11 HDMI-1"), so the leading token is the value
-        // whether it was chosen or typed - the same rule the Windows combo uses.
+        // configured, and a value the capability string omits is not a value the
+        // panel does not answer to. A picked item leaves its own text in the
+        // field, and that text is the decimal number and nothing else, so the
+        // leading token is the value whether it was chosen or typed - the same
+        // rule the Windows combo uses.
         let typed = self
             .ivars()
             .targets
@@ -1236,8 +1250,9 @@ impl App {
             .map_or_else(String::new, |combo| combo.stringValue().to_string());
         let target = match parse_num(typed.split_whitespace().next().unwrap_or("")) {
             Ok(value) => value,
-            // Not a number: so it is a label typed or left without its number, or
-            // empty. An item's position in the list is the other way to a value.
+            // Not a number: so the field is empty or holds something the user
+            // typed that is not a value. An item's position in the list is the
+            // other way to a value.
             Err(_) => {
                 let index = self
                     .ivars()
@@ -1247,7 +1262,7 @@ impl App {
                 match self.ivars().target_values.borrow().get(index as usize) {
                     Some(value) => *value,
                     None => {
-                        self.say(&mut state, "target input: a VCP 0x60 value, 0x11 or 17");
+                        self.say(&mut state, "target input: 17, or 0x11");
                         return;
                     }
                 }
@@ -1492,15 +1507,16 @@ fn combo_box(mtm: MainThreadMarker) -> Retained<NSComboBox> {
     combo.setEditable(true);
     combo.setSelectable(true);
     // Completion is what turns a field you are typing a number into into a field
-    // that fights you: "0x" is a prefix of every item. The list is there to be
-    // opened, not to guess.
+    // that fights you: the items are plain decimals, so half of them start with
+    // the digit just typed ("1" completes to 10, 11, 12 ...). The list is there to
+    // be opened, not to guess.
     combo.setCompletes(false);
     // Long input lists (a KVM reports a dozen) get a scroll view instead of a
     // window-taller menu; 10 is what fits the space the row has.
     combo.setNumberOfVisibleItems(10);
-    combo.setPlaceholderString(Some(&ns_str("0x11 or 17")));
+    combo.setPlaceholderString(Some(&ns_str("17, or 0x11")));
     combo.setToolTip(Some(&ns_str(
-        "Pick from the list, or type a VCP 0x60 value.",
+        "Pick from the list, or type the number the monitor's OSD shows. Decimal or 0x.",
     )));
     fixed_width(&combo, CONTROL_WIDTH);
     combo.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -1766,28 +1782,44 @@ fn agent_installed() -> bool {
     agent_path().is_some_and(|path| path.exists())
 }
 
-/// Does launchd hold the job right now? Only asked when a plist is actually on
-/// disk, because nothing without a file can be loaded and the question costs a
-/// process spawn. It is what keeps a plain re-Save honest: `load` answers a job
-/// that is already loaded, and `unload` one that is not, with a non-zero exit and a
-/// localised sentence, so deciding from the same fact launchd uses - before calling
-/// it - is what stops both of those reaching the status line as a failure.
-fn agent_loaded() -> bool {
-    Command::new("launchctl")
-        .arg("list")
-        .arg(AGENT_LABEL)
+/// This job's launchd target: `gui/<uid>/io.dotslash.monswitch`.
+///
+/// `enable` and `disable` are aimed at a target rather than at the plist, so the
+/// uid of the domain has to be in the string. It comes from `id -u`, the same way
+/// the launchd documentation writes it, because the uid is the login session's and
+/// not this process's effective one to read without a `libc` dependency.
+fn agent_target() -> Result<String> {
+    let output = Command::new("id")
+        .arg("-u")
         .output()
-        .is_ok_and(|output| output.status.success())
+        .map_err(|e| anyhow!("could not run id -u: {e}"))?;
+    let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || uid.is_empty() {
+        return Err(anyhow!(
+            "`id -u` gave no uid: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(format!("gui/{uid}/{AGENT_LABEL}"))
 }
 
-/// Make the OS match the tick: write the agent and hand it to launchd, or take it
-/// back out. Save calls it and nothing else does.
+/// Make the OS match the tick: write the agent and enable it, or disable it and
+/// take the file back out. Save calls it and nothing else does.
 ///
 /// The entry names the binary that is running, so there is no installer, no
 /// self-copy and no relaunch - which makes where the file lives part of the
 /// setting, and is the thing the README has to tell the user to get right: keep the
 /// binary somewhere permanent, because moving it means ticking the box off and on
 /// again afterwards.
+///
+/// Deliberately `enable`/`disable` and never `load`/`unload`: the `disable` state is
+/// a stored flag that survives without stopping anything, so unchecking the box
+/// turns the *next login* off and leaves the process the user is clicking in
+/// alone. `unload -w` does the opposite - it tears the job down, and when this very
+/// process was started by that job it kills the app in the middle of the Save that
+/// asked for it. `launchctl` also rejects `load` on a job it already holds and
+/// `unload` on one it does not, which is a failure to report about a box that is
+/// already in the state the user wanted.
 fn set_autostart(enable: bool) -> Result<()> {
     let Some(path) = agent_path() else {
         return Err(anyhow!("could not find your home directory"));
@@ -1796,54 +1828,51 @@ fn set_autostart(enable: bool) -> Result<()> {
     if enable {
         let program =
             std::env::current_exe().map_err(|e| anyhow!("could not find this executable: {e}"))?;
-        // Whether a file was there decides whether launchd can be holding the job
-        // at all, so it is asked first: this is the branch every Save takes once
-        // the box has been ticked once, and `load` on a loaded job is not a success
-        // to report. The file is still rewritten - a copy the user edited by hand
-        // goes back to what the box means - and a definition launchd already holds
-        // is refreshed from it at the next login.
-        let held = path.exists() && agent_loaded();
+        // The file first, then the flag: a plist on disk is the state the box shows
+        // and the thing launchd reads at the next login, so a failure after the
+        // write still leaves the user's tick installed rather than silently undone.
+        // The file is rewritten every time - a copy the user edited by hand goes
+        // back to what the box means - and clearing a `disable` left over from an
+        // earlier uncheck is exactly what `enable` is for.
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| anyhow!("could not create {}: {e}", dir.display()))?;
         }
         std::fs::write(&path, agent_plist(&program))
             .map_err(|e| anyhow!("could not write {}: {e}", path.display()))?;
-        if held {
-            return Ok(());
-        }
-        return launchctl("load", &path);
+        return launchctl("enable", &agent_target()?);
     }
 
-    // Unloading before removing the file is the order that works: `KeepAlive` is
-    // the setting that would otherwise have launchd holding on to a job whose file
-    // has just gone away, and the tick only reads back as off once the file is out.
-    if path.exists() && agent_loaded() {
-        launchctl("unload", &path)?;
-    }
-    match std::fs::remove_file(&path) {
+    // `disable` before the file goes: it is what stops a copy launchd has already
+    // read from being brought back by `KeepAlive` for the rest of this session. Its
+    // failure is reported but does not hold the removal up, because with no plist
+    // there is nothing for launchd to run at the next login either way, and a box
+    // that would not come off would be the worse bug. A uid that cannot be read is
+    // one of those failures rather than a reason to leave the file in place.
+    let disabled = match agent_target() {
+        Ok(target) => launchctl("disable", &target),
+        Err(e) => Err(e),
+    };
+    let removed = match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         // Somebody else undid it while the window was open: that is the state the
         // box asks for, not a failure.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(anyhow!("could not remove {}: {e}", path.display())),
-    }
+    };
+    disabled.and(removed)
 }
 
-/// `launchctl load|unload -w <path>`. The `-w` is what makes it stick: without it
-/// launchd changes the job for this session only and puts the stored enabled or
-/// disabled override back at the next login, which is the opposite of what a
-/// checkbox labelled "Start at login" means.
+/// `launchctl enable|disable <target>`, with launchd's own words when it has any.
 ///
 /// A process spawn on the main thread, so it blocks the window for as long as
 /// launchd takes: tens of milliseconds, on a click the user made deliberately, and
 /// it pumps no run loop, which is what keeps `State`'s borrow across the call
 /// un-re-enterable.
-fn launchctl(operation: &str, path: &Path) -> Result<()> {
+fn launchctl(operation: &str, target: &str) -> Result<()> {
     let output = Command::new("launchctl")
         .arg(operation)
-        .arg("-w")
-        .arg(path)
+        .arg(target)
         .output()
         .map_err(|e| anyhow!("could not run launchctl {operation}: {e}"))?;
     if output.status.success() {
@@ -1852,7 +1881,7 @@ fn launchctl(operation: &str, path: &Path) -> Result<()> {
     // launchd's own sentence when it has one, the exit status when it does not.
     let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(anyhow!(
-        "launchctl {operation} failed: {}",
+        "launchctl {operation} {target} failed: {}",
         if reason.is_empty() {
             output.status.to_string()
         } else {

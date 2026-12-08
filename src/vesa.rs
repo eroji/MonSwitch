@@ -1,95 +1,68 @@
-//! Human-readable names for VESA Input Select (VCP 0x60) values.
+//! VESA Input Select (VCP 0x60): what a value is displayed as, and the list to
+//! offer when the monitor will not say.
+//!
+//! Values are shown as plain decimal numbers, never as port names. A name has to
+//! come from somewhere, and there is nowhere honest to get it from: the MCCS code
+//! for "HDMI-2" is the same number on every panel and the socket it drives is not,
+//! vendors reuse the upper values for their own ports, and a wrong port name on a
+//! dropdown is worse than a bare number the user checks once against the OSD.
 
-/// Name of an input value, e.g. `HDMI-1`. `None` for anything unmapped.
-///
-/// The list is the MCCS v2.2 set of Input Select values, kept in the short form
-/// a combo box or popup has room for. USB-C is the one entry vendors have not
-/// agreed on: `0x1A` is what the ASUS panels report, `0x1B` is what ddcutil's
-/// monitor definitions use for DisplayPort-over-USB-C, so both are labelled and
-/// both say the same thing to the user.
-///
-/// Anything past `0x1B` is left unnamed on purpose. Monitors reuse the upper
-/// values for their own ports and a wrong port name is worse than a bare hex
-/// value the user can check against the OSD; where the capability string carries
-/// the monitor's own name for a value, that name wins over this table.
-pub fn label(value: u8) -> Option<&'static str> {
-    Some(match value {
-        0x01 => "VGA-1",
-        0x02 => "VGA-2",
-        0x03 => "DVI-1",
-        0x04 => "DVI-2",
-        0x05 => "Composite-1",
-        0x06 => "Composite-2",
-        0x07 => "S-Video-1",
-        0x08 => "S-Video-2",
-        0x09 => "Tuner-1",
-        0x0A => "Tuner-2",
-        0x0B => "Tuner-3",
-        0x0C => "Component-1",
-        0x0D => "Component-2",
-        0x0E => "Component-3",
-        0x0F => "DisplayPort-1",
-        0x10 => "DisplayPort-2",
-        0x11 => "HDMI-1",
-        0x12 => "HDMI-2",
-        0x1A | 0x1B => "USB-C",
-        _ => return None,
-    })
-}
-
-/// The input values this module has a name for, ascending.
+/// Every MCCS Input Select value, `0x01..=0x1B`, ascending.
 ///
 /// This is the fallback a settings window offers when the monitor publishes no
-/// capability string, and nothing more: whatever the monitor's own `60(...)`
-/// list declares always wins, because this list is every input of every panel,
-/// not a claim about the one on the desk. `0x00` is deliberately absent - it
-/// means "no source" on some panels and "unset" in the config, so it must never
-/// be something a user can pick.
+/// capability string, and nothing more. It is a superset: every input of every
+/// panel, including the composite, tuner and component values a modern KVM
+/// monitor cannot have, so it is not a claim about the one on the desk. Whatever
+/// the monitor's own `60(...)` list declares always replaces it. `0x00` is
+/// deliberately absent - it means "no source" on some panels and "unset" in the
+/// config, so it must never be something a user can pick.
+const STANDARD_INPUTS: [u8; 27] = [
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B,
+];
+
+/// The input values to offer when the monitor declares none, ascending.
 pub fn standard_inputs() -> Vec<u8> {
-    (0x01..=0x1B)
-        .filter(|value| label(*value).is_some())
-        .collect()
+    STANDARD_INPUTS.to_vec()
 }
 
-/// Display form of an input value: its label when known, hex when not.
+/// Display form of an input value: `15`, `26`. Plain decimal, no name, and it
+/// never fails.
 ///
-/// The hex always leads: it is what the user cross-checks in the OSD and what
-/// they type into the free-form field when the capability string lists nothing.
-/// The argument is the raw 16-bit VCP value, of which only a value that fits in
-/// one byte can name an input source.
+/// Decimal because it is what the config file, the log and the typed field all
+/// use, and hex and decimal only look different to whoever wrote the spec. The
+/// argument is the raw 16-bit VCP value: anything in `u16` is displayable, since
+/// nothing here claims to know which of them are inputs.
 pub fn describe(value: u16) -> String {
-    let hex = format!("0x{value:02X}");
-    match u8::try_from(value).ok().and_then(label) {
-        Some(name) => format!("{hex} {name}"),
-        None => hex,
-    }
+    value.to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Values are the number the user typed, cross-checks and greps the log for,
+    /// so `0x0F` is "15" and nothing else. In particular `describe(0x2A)`, a value
+    /// no MCCS table names, is still just its number.
     #[test]
-    fn labels_the_standard_input_sources() {
-        assert_eq!(describe(0x0F), "0x0F DisplayPort-1");
-        assert_eq!(describe(0x11), "0x11 HDMI-1");
-        assert_eq!(describe(0x12), "0x12 HDMI-2");
-        assert_eq!(describe(0x1A), "0x1A USB-C");
-        assert_eq!(describe(0x2A), "0x2A");
+    fn shows_input_values_as_plain_decimal() {
+        assert_eq!(describe(0x0F), "15");
+        assert_eq!(describe(0x11), "17");
+        assert_eq!(describe(0x12), "18");
+        assert_eq!(describe(0x1A), "26");
+        assert_eq!(describe(0x2A), "42");
     }
 
     /// The fallback list a monitor with no capability string gets: the ports a
     /// KVM switch is wired to have to be in it, `0x00` must never be, and the
     /// combo box reads top to bottom, so it has to be ascending.
     #[test]
-    fn fallback_list_offers_the_named_inputs_in_order() {
+    fn fallback_list_offers_the_mccs_values_in_order() {
         let inputs = standard_inputs();
         for value in [0x0F, 0x11, 0x12, 0x1A] {
             assert!(inputs.contains(&value), "0x{value:02X} is missing");
         }
         assert!(!inputs.contains(&0x00), "0x00 means unset, not an input");
         assert!(inputs.is_sorted());
-        // Nothing unnamed sneaks in: the list is exactly what `label` covers.
-        assert!(inputs.iter().all(|value| label(*value).is_some()));
     }
 }

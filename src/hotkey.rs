@@ -12,6 +12,7 @@ use anyhow::{Result, anyhow};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use monswitch::config::{self, LoadStatus};
 use monswitch::keycombo::KeyCombo;
+use monswitch::vesa;
 use std::{
     str::FromStr,
     sync::{
@@ -92,7 +93,14 @@ impl HotkeyController {
                     // before the USB hub moves.
                     thread::sleep(Duration::from_millis(cfg.delay_ms));
                     match ddc::apply(&cfg) {
-                        Ok(()) => log(&format!("switched input to 0x{:X}", cfg.target_input)),
+                        // The panel's own line, not just "it worked": with two
+                        // identical panels on the desk this is the only record of
+                        // which one the write reached. The value is in the same
+                        // plain decimal the windows and the config use.
+                        Ok(panel) => log(&format!(
+                            "switched input to {target} on {panel}",
+                            target = vesa::describe(cfg.target_input),
+                        )),
                         Err(e) => log(&format!("switch failed: {e:#}")),
                     }
                     // Ignore stray repeats while the monitor re-syncs.

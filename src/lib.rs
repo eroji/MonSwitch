@@ -10,9 +10,8 @@ pub mod vesa;
 mod tests {
     #[test]
     fn crate_links() {
-        // Unknown values keep their hex form through Task 3 and beyond, so this
-        // assertion stays true when the VESA table lands.
-        assert_eq!(crate::vesa::describe(0x2A), "0x2A");
+        // Every value, named by MCCS or not, is just its decimal number.
+        assert_eq!(crate::vesa::describe(0x2A), "42");
     }
 }
 

@@ -247,7 +247,14 @@ pub fn read_targets(monitor: Option<&str>) -> Result<Targets> {
 /// Write what the config asks for: the pre-writes in order, then Input Select.
 ///
 /// Assumes the caller already waited `delay_ms` if it wanted to.
-pub fn apply(cfg: &Config) -> Result<()> {
+///
+/// The `Ok` value is [`describe`] of the panel the write landed on, and callers
+/// put it in their log line. On a desk with two identical panels that is the only
+/// way to tell, after the fact, whether the hotkey moved the screen in front of
+/// the user or the phantom twin next to it: `find_monitor` answers whichever one
+/// the config names or probes first, and a successful write says nothing about
+/// which that was unless the caller says so.
+pub fn apply(cfg: &Config) -> Result<String> {
     let mut mon = find_monitor(cfg.monitor.as_deref())?;
     for w in &cfg.pre_writes {
         mon.handle
@@ -258,5 +265,5 @@ pub fn apply(cfg: &Config) -> Result<()> {
     mon.handle
         .set_vcp_feature(INPUT_SELECT, cfg.target_input)
         .with_context(|| format!("setting input to 0x{:X}", cfg.target_input))?;
-    Ok(())
+    Ok(describe(&mon))
 }
