@@ -1,5 +1,8 @@
 # monswitch pipeline
 #
+# test           unit tests for the pure logic in src/lib.rs, on the shared
+#                Docker runner. The only job that runs in every pipeline, branch
+#                pushes included: it needs no backend and no window server.
 # build:macos    runs on the Mac Studio (shell executor, tag `macos`, Apple
 #                Silicon). Builds the binary, wraps it in Monswitch.app with the
 #                icon from icon-macos-1024.png, ad-hoc signs the bundle.
@@ -9,9 +12,10 @@
 #                Windows 10+ like any other. MSVC would need a Windows machine
 #                or cargo-xwin; nothing here depends on MSVC-only tooling.
 #
-# Release-only, like the rest of the group: a vMAJOR.MINOR.PATCH tag is the only
-# push that builds. "Run pipeline" from the web UI also builds, so the pipeline
-# can be tested without tagging:
+# When a pipeline runs: every push to a branch creates one, and in it only `test`
+# runs, so ordinary commits are checked. The two build jobs are release-only: a
+# vMAJOR.MINOR.PATCH tag is the only push that builds. "Run pipeline" from the web
+# UI builds both as well, so the pipeline can be tried without tagging:
 #
 #   git tag v0.1.2 && git push origin v0.1.2
 #
@@ -37,6 +41,7 @@ workflow:
   rules:
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
     - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH
 
 stages: [build]
 
@@ -50,6 +55,10 @@ test:
 
 build:macos:
   stage: build
+  # Release-only: a branch push creates the pipeline but runs only `test`.
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+    - if: $CI_PIPELINE_SOURCE == "web"
   tags: [macos]
   interruptible: true
   artifacts:
@@ -132,6 +141,10 @@ build:macos:
 # picked up by the Mac Studio runner (which is tagged) and vice versa.
 build:windows:
   stage: build
+  # Release-only: a branch push creates the pipeline but runs only `test`.
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+    - if: $CI_PIPELINE_SOURCE == "web"
   image: rust:1-slim
   interruptible: true
   artifacts:
