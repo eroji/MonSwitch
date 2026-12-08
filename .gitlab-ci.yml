@@ -40,7 +40,7 @@ build:macos:
     # web run, so this is never empty.
     name: "monswitch-$CI_COMMIT_REF_SLUG-macos-arm64"
     paths:
-      - target/release/monswitch
+      - dist/Monswitch.app
       - README.md
     expire_in: 1 year
   script:
@@ -51,8 +51,50 @@ build:macos:
     # Fail loudly on a non-Apple-Silicon runner: IOAVService, which the macOS DDC
     # backend uses, only exists on arm64.
     - file target/release/monswitch | grep -q arm64
-    # Ad-hoc signature: a copied binary is then signed-but-untrusted instead of
-    # corrupt. Gatekeeper still needs the quarantine flag cleared by hand.
-    - codesign --force --sign - target/release/monswitch
     # Proves the binary executes; needs no monitor attached.
     - ./target/release/monswitch config
+    # --- app bundle ---------------------------------------------------------
+    # macOS takes an app's icon from the bundle, not from the executable, so the
+    # artifact has to be a .app. Version comes from the tag, 0.1.0 on a web run.
+    - VERSION="${CI_COMMIT_TAG#v}"; VERSION="${VERSION:-0.1.0}"
+    - APP="dist/Monswitch.app"
+    - rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+    - cp target/release/monswitch "$APP/Contents/MacOS/monswitch"
+    # iconutil wants an .iconset folder with these exact names, 1x and 2x for
+    # every size macOS asks for; sips does the resampling from the 1024 source.
+    - ICONSET="dist/icon.iconset"
+    - rm -rf "$ICONSET" && mkdir -p "$ICONSET"
+    - |
+      for s in 16 32 128 256 512; do
+        sips -z $s $s icon-macos-1024.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+        sips -z $((s * 2)) $((s * 2)) icon-macos-1024.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+      done
+    - iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns"
+    - rm -rf "$ICONSET"
+    # LSUIElement keeps it out of the Dock and the app switcher, matching the
+    # Accessory activation policy the binary already sets at runtime.
+    - |
+      cat > "$APP/Contents/Info.plist" <<PLIST
+      <?xml version="1.0" encoding="UTF-8"?>
+      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+      <plist version="1.0">
+      <dict>
+        <key>CFBundleName</key><string>monswitch</string>
+        <key>CFBundleDisplayName</key><string>monswitch</string>
+        <key>CFBundleIdentifier</key><string>io.dotslash.monswitch</string>
+        <key>CFBundleExecutable</key><string>monswitch</string>
+        <key>CFBundleIconFile</key><string>icon</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+        <key>CFBundleVersion</key><string>${VERSION}</string>
+        <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+        <key>LSMinimumSystemVersion</key><string>12.0</string>
+        <key>LSUIElement</key><true/>
+        <key>NSHighResolutionCapable</key><true/>
+      </dict>
+      </plist>
+      PLIST
+    # Sign the bundle, not the loose binary: the nested executable is covered by
+    # the bundle signature, and a binary signed before being copied in leaves the
+    # outer container unsigned.
+    - codesign --force --sign - "$APP"
+    - codesign --verify --verbose=2 "$APP"

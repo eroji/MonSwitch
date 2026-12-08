@@ -16,15 +16,17 @@ cargo build --release
 ```
 
 The binary ends up at `target/release/monswitch` (or `monswitch.exe` on Windows).
+CI builds wrap it in `Monswitch.app` (that is where macOS takes the icon from); a local `cargo build` gives you just the binary.
 
 Prebuilt macOS (Apple Silicon) binaries come from the `build:macos` job in the
 GitLab pipeline: push a `v*` tag, or run a pipeline from the web UI, then
-download the artifact from the pipeline page. Windows binaries need a Windows
-runner; until there is one, build on Windows with `cargo build --release`.
+download the `Monswitch.app` artifact from the pipeline page. Windows binaries
+need a Windows runner; until there is one, build on Windows with
+`cargo build --release`.
 
-A binary downloaded from CI is quarantined by Gatekeeper; after unzipping run
-`xattr -d com.apple.quarantine monswitch` (or right-click → Open) before
-running it.
+A bundle downloaded from CI is quarantined by Gatekeeper; clear the flag before
+first launch with `xattr -dr com.apple.quarantine /Applications/Monswitch.app`
+(or right-click → Open).
 
 ## Commands
 
@@ -62,4 +64,4 @@ delay_ms = 150
 - **Windows:** put a shortcut to `monswitch.exe` in `shell:startup`. It's a GUI-subsystem
   binary, so no console window opens.
 - **macOS:** use a LaunchAgent in `~/Library/LaunchAgents/` with `RunAtLoad` and `KeepAlive`
-  pointing at the binary. It runs without a Dock icon.
+  pointing at `/Applications/Monswitch.app/Contents/MacOS/monswitch`. It runs without a Dock icon.
