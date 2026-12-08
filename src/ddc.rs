@@ -11,7 +11,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use ddc_hi::{Ddc, Display};
 use monswitch::caps;
 use monswitch::config::{self, Config};
-use std::{thread, time::Duration};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 /// MCCS VCP code for "Input Select".
 pub const INPUT_SELECT: u8 = 0x60;
@@ -810,4 +813,138 @@ fn write(mon: &mut Display, cfg: &Config) -> Result<()> {
 pub fn apply(cfg: &Config) -> Result<String> {
     let mut r = resolve(cfg.monitor.as_deref())?;
     apply_resolved(cfg, &mut r)
+}
+
+/// Dump each panel's capability string, with retries and timings.
+/// Diagnostic only: the settings windows never call this.
+///
+/// The symptom this answers: on macOS the capability read can block for the full
+/// transport timeout (~30 s) and then return nothing, while the same panel answers
+/// instantly on Windows. [`read_panel`] cannot tell the operator which situation a
+/// desk is in - on macOS it deliberately asks nothing at all - so this asks the
+/// question directly, three times per panel, and prints how long each answer took.
+/// "Slow but works", "always empty" and "the call is not implemented and blocks"
+/// are three different futures for the macOS window's input list, and only the
+/// timings separate them.
+///
+/// Serial on purpose: retries and per-attempt durations are the measurement, and
+/// [`probe_panels`]-style concurrency would blur exactly what is being measured.
+/// The three attempts of a panel are buffered and printed after they have all
+/// run, so the `[n]` header can carry the caps model like `list` does; the
+/// operator waits on the panel either way, not on the printing. An error on all
+/// three attempts is the panel's answer, not the command's failure: the line says
+/// so and the next panel is asked too.
+pub fn caps_report() -> Result<()> {
+    let mut displays = Display::enumerate();
+    if displays.is_empty() {
+        println!("No DDC/CI-capable monitors found.");
+    }
+    for (n, d) in displays.iter_mut().enumerate() {
+        // Each entry is one timed attempt: how long the call took and the bytes
+        // or the rendered error it answered with. The error is stringified here
+        // because `ddc_hi::Error` is not `Clone` and the list is printed later.
+        let mut attempts: Vec<(Duration, std::result::Result<Vec<u8>, String>)> = Vec::new();
+        for attempt in 1..=3 {
+            if attempt > 1 {
+                // A short gap so a panel still chewing on the previous request
+                // gets a moment before the next one lands on the wire.
+                thread::sleep(Duration::from_millis(200));
+            }
+            // `Instant` straddles only the DDC call; formatting never counts.
+            let start = Instant::now();
+            let outcome = d.handle.capabilities_string().map_err(|e| e.to_string());
+            attempts.push((start.elapsed(), outcome));
+        }
+
+        // The header like `list`'s, with the model from the first attempt that
+        // got a string; a panel that never answered prints `describe` bare.
+        let first_ok = attempts.iter().find_map(|(_, r)| r.as_ref().ok());
+        println!(
+            "[{n}] {}",
+            describe(
+                d,
+                first_ok
+                    .and_then(|bytes| caps::model_name(bytes))
+                    .as_deref()
+            )
+        );
+
+        for (i, (elapsed, outcome)) in attempts.iter().enumerate() {
+            let ms = elapsed.as_millis();
+            match outcome {
+                Ok(bytes) => {
+                    println!("  attempt {}: {} bytes in {ms} ms", i + 1, bytes.len());
+                    print_wrapped("ascii", &escape_ascii(bytes));
+                    print_wrapped("hex", &hex_bytes(bytes));
+                    // Parser verdict next to the raw bytes, so an operator can
+                    // see whether `model(...)`/`60(...)` were read as they look.
+                    println!(
+                        "  model: {}",
+                        caps::model_name(bytes).as_deref().unwrap_or("none")
+                    );
+                    let values = caps::parse_input_values(bytes);
+                    // Decimals, matching how the bytes look to a human counting
+                    // hex by hand: the operator compares this against `60(...)`.
+                    let listed: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+                    let inputs = if values.is_empty() {
+                        "none".to_string()
+                    } else {
+                        listed.join(", ")
+                    };
+                    println!("  inputs: {inputs}");
+                }
+                Err(e) => println!("  attempt {attempt}: {e} after {ms} ms", attempt = i + 1),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A capability string as one line of printable ASCII: visible characters stay,
+/// everything else (tabs, the newlines some panels fold on, vendor bytes) becomes
+/// `.` so the line cannot break the report's own layout.
+fn escape_ascii(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+/// The same bytes as lowercase hex, space-separated so an operator can count to
+/// an offset in the wrapped output.
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One `label: text` entry, wrapped at ~100 columns with continuation lines
+/// aligned under the text. Chunks by `char`s because the escaped string is
+/// already pure ASCII by construction, and counting columns by byte would be a
+/// panic on anything else.
+fn print_wrapped(label: &str, text: &str) {
+    let head = format!("  {label}: ");
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        // A zero-byte read is a result worth seeing, not a line to swallow.
+        println!("{}", head.trim_end());
+        return;
+    }
+    for (i, chunk) in chars.chunks(100).enumerate() {
+        let line: String = chunk.iter().collect();
+        if i == 0 {
+            println!("{head}{line}");
+        } else {
+            // Same indent as the first line's text, without the label.
+            println!("{}{line}", " ".repeat(head.chars().count()));
+        }
+    }
 }

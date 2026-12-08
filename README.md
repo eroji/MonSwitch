@@ -40,6 +40,7 @@ first launch with `xattr -dr com.apple.quarantine /Applications/MonSwitch.app`
 | `monswitch set 0x0F` | Switches the input right away (good for testing values) |
 | `monswitch switch` | Does exactly what the hotkey does, once |
 | `monswitch config` | Prints the config file path |
+| `monswitch caps` | Dumps each monitor's capability string and how long the read took — for diagnosing a panel that will not list its inputs |
 
 The first time it runs, it writes a config template here:
 

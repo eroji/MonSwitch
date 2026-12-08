@@ -162,6 +162,7 @@ USAGE:
   monswitch set <n>    switch input now (decimal or 0x hex), e.g. monswitch set 0x0F
   monswitch switch     do what the hotkey does, once
   monswitch config     print the config file path
+  monswitch caps       dump each monitor's capability string (diagnostic)
 
 config: {}",
         config::config_path().display()
@@ -230,6 +231,7 @@ fn main() {
         // status, and `monswitch list` is where the panel names are read, so the
         // value is dropped here rather than printed on a stdout a script parses.
         Some("switch") => load_config().and_then(|c| ddc::apply(&c).map(|_| ())),
+        Some("caps") => ddc::caps_report(),
         Some("config") => {
             println!("{}", config::config_path().display());
             Ok(())
