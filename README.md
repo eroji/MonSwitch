@@ -106,20 +106,6 @@ delay_ms = 0                 # raise to ~150 only if the keys go to the wrong ho
 Windows may warn about `MonSwitch.exe` the first time — it is unsigned and new, which is
 what SmartScreen reacts to. Allow it once, or sign the binary.
 
-## Install (Windows)
-
-The window has an **Install…** button next to Save. It copies `MonSwitch.exe` to
-`%LOCALAPPDATA%\Programs\MonSwitch`, adds a Start-menu shortcut, and points the
-autostart entry at that copy with `--tray`, then offers to restart into it. Nothing
-needs administrator rights and your settings in `%APPDATA%\monswitch` are untouched.
-
-Once it runs from there the button reads **Uninstall…**: that removes the shortcut and
-the autostart entry and schedules the exe for deletion at the next restart (a running
-image cannot delete itself). Settings stay.
-
-macOS has no button for this: the app is installed by moving `MonSwitch.app` wherever you
-want it and dragging it to Login Items if you want it at login.
-
 ## Start at login
 
 Tick **Start with Windows** / **Start at login** in the window and Save. That is the whole
@@ -130,7 +116,7 @@ the binary and `--tray`. Untick and Save to remove either. The flag is why a log
 put a window in front of you; double-clicking the app still opens one.
 
 Both of those point at **where the executable is at the time you tick the box**, so keep it
-somewhere permanent first (`%LOCALAPPDATA%\Programs\monswitch\` on Windows,
+somewhere permanent first (`%LOCALAPPDATA%\Programs\MonSwitch\` on Windows,
 `/Applications/MonSwitch.app` on macOS). Move the file afterwards and the entry points at
 nothing; retick it from the new location. On Windows **Install…** does that move for you,
 from the same window (below).
@@ -170,8 +156,9 @@ Run this on each machine after installing a build; nothing in CI can click a con
 6. Unplug the monitor or let it sleep, press the hotkey: `monswitch.log` says the write
    failed and the app keeps running. Then use **Switch now** with the window shut: a dialog
    says the same thing, and the hotkey works again when the monitor is back. While the
-   window is open, the Monitor and Target input controls say `reading…` and then
-   `could not read` on a desk that will not answer.
+   window is open, the controls say `reading…`; a desk that will not answer leaves the
+   Target input empty but editable, with the saved number still in the field, and the
+   Monitor control says `could not read`.
 7. Put a different app on the hotkey you want: Save reports it in a dialog and the previous
    combo keeps working.
 8. Break the config by hand (`bogus = 1`), restart: the window opens with a dialog that
