@@ -59,8 +59,8 @@ static DDC: Mutex<()> = Mutex::new(());
 /// So hardware access is serialised here rather than in the callers, where it
 /// would have to be remembered twice (both settings windows) and got wrong
 /// once. The public entries that touch a panel take it: [`read_desk`],
-/// [`list_displays`], [`read_targets`], [`resolve`], [`apply`],
-/// [`apply_resolved`] and [`caps_report`]; `main.rs`'s `set` command wraps
+/// [`read_targets`], [`resolve`], [`apply`], [`apply_resolved`] and
+/// [`caps_report`]; `main.rs`'s `set` command wraps
 /// itself. What stays unlocked is everything those call internally -
 /// [`find_monitor`], [`choose`], [`decide`], [`read_panel`], [`write`] -
 /// because the lock is not reentrant and
@@ -714,53 +714,12 @@ fn ambiguous(
     )
 }
 
-/// Every connected monitor, for a combo box. Holds [`with_ddc`]'s lock for the
-/// whole listing, so a second reader of the same desk waits its turn instead of
-/// interleaving transactions with this one.
-///
-/// Nothing in this app calls it since both settings windows started reading the
-/// desk once at startup ([`read_desk`], whose `entries` is exactly what this
-/// returns): a window that wanted its combo from here would be paying for a
-/// second sweep of every panel. It stays as the listing entry point - the shape a
-/// combo box needs, and the one question that does not need a chosen panel - and
-/// `entries` is where that shape is built, shared with the desk read.
-#[allow(dead_code)]
-pub fn list_displays() -> Result<Vec<DisplayEntry>> {
-    with_ddc(list_displays_unlocked)
-}
-
-/// Every connected monitor, for a combo box.
-///
-/// Reads every panel's capability string, which is where the only name a Windows
-/// panel has is written - macOS panels answer the same read, flakily, and it is
-/// the string behind the input lists below - so every platform is asked, through
-/// [`read_panel`]'s retries. That read is a DDC transaction per panel, all of
-/// them run at once by [`probe_panels`] so a sleeping panel cannot hold the combo
-/// empty for its timeout and then hand over to the next sleeper's; the caller runs
-/// this on a worker thread rather than in the window procedure, because it cannot
-/// pump window messages while it waits either way.
-fn list_displays_unlocked() -> Result<Vec<DisplayEntry>> {
-    let displays = Display::enumerate();
-    if displays.is_empty() {
-        bail!("no DDC/CI-capable monitors found (is DDC/CI enabled in the monitor's OSD?)");
-    }
-    // One capability read per panel, concurrently, kept at the panel's own
-    // position: a vanished panel or a dead probe thread reads as the same
-    // silence as a panel that would not answer.
-    let panels: Vec<Option<Panel>> = probe_panels(displays.len(), read_panel)
-        .into_iter()
-        .map(|read| read.flatten())
-        .collect();
-    Ok(entries(&displays, &panels))
-}
-
 /// The combo's items for an enumerated desk whose capability strings have been
 /// read: one line per panel, in enumeration order, with the `[#n]` suffix on the
 /// labels that repeat.
 ///
-/// Split out of [`list_displays_unlocked`] because the desk read has the same two
-/// lists in hand and has to answer for the same combo: what the sweep is for is
-/// not a second opinion about what the panels are called.
+/// Built from the same two lists the desk read already has in hand, so a sweep
+/// costs one opinion about what the panels are called, not two.
 fn entries(displays: &[Display], panels: &[Option<Panel>]) -> Vec<DisplayEntry> {
     let mut entries: Vec<DisplayEntry> = displays
         .iter()
