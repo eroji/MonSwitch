@@ -1,6 +1,6 @@
 [package]
 name = "monswitch"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "Global hotkey that switches a monitor's input over DDC/CI (Windows + macOS)"
 
@@ -17,6 +17,11 @@ toml = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
+# Build-time only: embeds icon.ico and the version strings in the .exe. Adds
+# nothing to the binary or to macOS builds.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"
