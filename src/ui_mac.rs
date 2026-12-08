@@ -2142,7 +2142,7 @@ pub fn run(start_hidden: bool) -> Result<()> {
     // Before anything visible: a second copy would register the same hotkey, fail,
     // and leave a phantom process beside the one that works.
     if !single_instance() {
-        log("another monswitch is running; asked it to show its window");
+        log("another MonSwitch is running; asked it to show its window");
         ask_running_instance_to_show();
         return Ok(());
     }

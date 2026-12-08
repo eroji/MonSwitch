@@ -22,7 +22,7 @@
     </dependentAssembly>
   </dependency>
   <!-- The app registers a global hotkey and writes VCP features to a monitor.
-       Neither needs elevation, and an elevated monswitch would sit above the very
+       Neither needs elevation, and an elevated MonSwitch would sit above the very
        windows it exists to serve: the keyboard would move to a machine whose
        desktop it cannot draw on. asInvoker is a decision, not a default. The
        trustInfo namespace covers the elements inside it, so they carry none. -->

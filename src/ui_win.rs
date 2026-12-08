@@ -160,7 +160,7 @@ const BALLOON_TEXT: &str = "Still running in the tray";
 pub(crate) const APP_TITLE: &str = "MonSwitch";
 
 /// Single-instance lock name. `Local\` is per-session on purpose: two users on
-/// one machine each own a keyboard, so each gets to own a monswitch. The handle
+/// one machine each own a keyboard, so each gets to own a MonSwitch. The handle
 /// is deliberately never closed: letting go of it mid-run would allow a second
 /// copy beside this one, and process exit takes it back.
 const INSTANCE_MUTEX: &str = "Local\\monswitch";
@@ -457,7 +457,7 @@ pub fn run(start_hidden: bool) -> Result<()> {
         // Before anything visible: a second copy would register the same hotkey,
         // fail, and leave a phantom process beside the one that works.
         if second_instance() {
-            log("another monswitch is running; asked it to show its window");
+            log("another MonSwitch is running; asked it to show its window");
             return Ok(());
         }
 
@@ -574,7 +574,7 @@ pub fn run(start_hidden: bool) -> Result<()> {
     }
 }
 
-/// True when another monswitch already holds [`INSTANCE_MUTEX`], after asking it
+/// True when another MonSwitch already holds [`INSTANCE_MUTEX`], after asking it
 /// to show its window. The handle is deliberately never closed on the way out:
 /// letting go of it while this process runs would allow a third copy beside it,
 /// and process exit closes it for us.
@@ -595,7 +595,7 @@ unsafe fn second_instance() -> bool {
     if other.is_null() {
         // Held by a process that is still starting or already closing. It owns
         // the hotkey, so this one must not take a second registration.
-        log("monswitch is starting or stopping elsewhere; leaving it alone");
+        log("MonSwitch is starting or stopping elsewhere; leaving it alone");
     } else {
         PostMessageW(other, WM_SHOW_SETTINGS, 0, 0);
     }
@@ -967,7 +967,7 @@ unsafe fn autostart_checked(dialog: HWND) -> bool {
 
 /// Put the box in the state the registry is in. The checkbox reports what
 /// `HKCU\..\Run` holds rather than what the last session left behind, so an entry
-/// written by another copy of monswitch, or by an earlier build of this one, shows
+/// written by another copy of MonSwitch, or by an earlier build of this one, shows
 /// up as ticked instead of being silently rewritten on the next Save. (The
 /// `shell:startup` shortcut the README used to recommend is a different mechanism
 /// and reads as unchecked: the box reflects the key Save writes.)
@@ -995,7 +995,7 @@ fn autostart_enabled() -> bool {
     autostart_path().as_deref() == Some(run_command_for(&path).as_str())
 }
 
-/// Add or remove monswitch's login entry, naming the running exe, in whichever
+/// Add or remove MonSwitch's login entry, naming the running exe, in whichever
 /// direction the box says - through the same helpers `/install` and `/uninstall`
 /// write, so the slot, its value and whoever fills it cannot disagree. Only Save
 /// calls this: everything else in this window writes on Save, so a tick the user

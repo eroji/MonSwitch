@@ -97,7 +97,7 @@ pub fn with_ddc<T>(f: impl FnOnce() -> T) -> T {
 /// looking like a typo.
 const PATTERN_FLOOR: usize = 3;
 
-/// What the monitor combo shows for `monitor = None`: monswitch drives whichever
+/// What the monitor combo shows for `monitor = None`: MonSwitch drives whichever
 /// panel the config names or, when nothing is named, the one panel that answers. Two
 /// panels that both answer is an error, not a guess, so this entry is a promise that
 /// the app will not pick a panel the user has not chosen. The WinAPI backend gives
@@ -706,7 +706,7 @@ fn ambiguous(
     };
     anyhow!(
         "more than one monitor {claim}: {}\n\
-         {asked}monswitch will not guess which one to write to: a switch on the wrong \
+         {asked}MonSwitch will not guess which one to write to: a switch on the wrong \
          panel reports success and changes nothing you can see. Set `monitor` in {} to \
          one of these names, or pick it in the settings window.",
         named.join(", "),

@@ -53,10 +53,12 @@ use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 /// Startup tab and every other launcher write, under `HKCU` so no elevation is
 /// needed and the entry belongs to whoever is logged in.
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-/// The value name within it. One per program, so this is monswitch's slot; a
+/// The value name within it. One per program, so this is MonSwitch's slot; a
 /// second copy of the app writing a different path would land here too, which is
 /// why the settings window's checkbox compares the whole command rather than
-/// just its presence.
+/// just its presence. Do not rename: an existing install's autostart entry is
+/// under this name, and renaming it would leave the old one behind and start the
+/// app twice.
 const RUN_VALUE: &str = "monswitch";
 /// What the Run-key handles are opened for: `KEY_SET_VALUE`, to write or delete the
 /// value, and `KEY_WOW64_64KEY` because this is a 64-bit binary and the Run key has
@@ -251,7 +253,7 @@ pub fn uninstall() -> Result<()> {
 
 // ---- the login entry ------------------------------------------------------
 
-/// The command monswitch's [`RUN_KEY`] entry holds, exactly as stored, or `None`
+/// The command MonSwitch's [`RUN_KEY`] entry holds, exactly as stored, or `None`
 /// when there is no entry to read or the registry would not answer. The reason a
 /// read failed goes to the log here, because both callers - the settings
 /// window's checkbox and the two install commands - only have the question this
@@ -266,7 +268,7 @@ pub fn autostart_path() -> Option<String> {
     }
 }
 
-/// Point monswitch's [`RUN_KEY`] entry at `exe`: the path in double quotes, then
+/// Point MonSwitch's [`RUN_KEY`] entry at `exe`: the path in double quotes, then
 /// `--tray` when `tray`. That key is parsed as a command line, so an unquoted
 /// `C:\Users\Kim My\monswitch.exe` starts a program called `C:\Users\Kim` with an
 /// argument, and nothing appears to happen at login; every launcher quotes it for
@@ -283,7 +285,7 @@ pub fn set_autostart(exe: &Path, tray: bool) -> io::Result<()> {
     write_run_value(&command)
 }
 
-/// Remove monswitch's entry from [`RUN_KEY`]. `Ok(true)` means the entry was
+/// Remove MonSwitch's entry from [`RUN_KEY`]. `Ok(true)` means the entry was
 /// there and is gone; `Ok(false)` means there was nothing to remove. The
 /// checkbox's untick and `/uninstall` both call this.
 pub fn clear_autostart() -> io::Result<bool> {
@@ -320,14 +322,14 @@ pub fn clear_autostart() -> io::Result<bool> {
     Ok(true)
 }
 
-/// The command the Run key holds for monswitch: the path in double quotes, then
+/// The command the Run key holds for MonSwitch: the path in double quotes, then
 /// `--tray`. The settings window compares against this exact string to decide
 /// whether its checkbox is ticked, and `/install` writes it for the copy.
 pub(crate) fn run_command_for(path: &str) -> String {
     format!("\"{path}\" --tray")
 }
 
-/// Write monswitch's [`RUN_KEY`] entry, with `command` as its value. Taking the
+/// Write MonSwitch's [`RUN_KEY`] entry, with `command` as its value. Taking the
 /// whole command line is what lets the login entry name a binary that is not
 /// this one: the checkbox passes the running exe, `/install` passes the copy.
 fn write_run_value(command: &str) -> io::Result<()> {
@@ -380,7 +382,7 @@ fn write_run_value(command: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// monswitch's raw Run value, or `None` when there is no entry to read. The
+/// MonSwitch's raw Run value, or `None` when there is no entry to read. The
 /// buffer grows while the registry says it is too small: the command is a path
 /// the user chose, so no fixed size is safe.
 fn read_run_value() -> io::Result<Option<String>> {

@@ -1,4 +1,4 @@
-# monswitch pipeline
+# MonSwitch pipeline
 #
 # test           unit tests for the pure logic in src/lib.rs, on the shared
 #                Docker runner. The only job that runs in every pipeline, branch
@@ -6,7 +6,7 @@
 # build:macos    runs on the Mac Studio (shell executor, tag `macos`, Apple
 #                Silicon). Builds the binary, wraps it in MonSwitch.app with the
 #                icon from icon-macos-1024.png, ad-hoc signs the bundle.
-# build:windows  cross-compiles monswitch.exe on the shared Docker runner with
+# build:windows  cross-compiles the Windows binary on the shared Docker runner with
 #                mingw-w64. No Windows host is involved: the GNU target links
 #                against mingw's Win32 import libraries and the .exe runs on
 #                Windows 10+ like any other. MSVC would need a Windows machine

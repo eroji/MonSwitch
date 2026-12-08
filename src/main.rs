@@ -1,4 +1,4 @@
-// monswitch: press a global hotkey, the monitor switches to the other computer.
+// MonSwitch: press a global hotkey, the monitor switches to the other computer.
 //
 // Run the same binary on both machines. Each machine's config names the input
 // to switch TO, so the hotkey always means "go to the other one". Because the
@@ -157,17 +157,17 @@ fn cmd_list() -> Result<()> {
 
 fn usage() {
     println!(
-        "monswitch — switch monitor input over DDC/CI with a global hotkey
+        "MonSwitch — switch monitor input over DDC/CI with a global hotkey
 
 USAGE:
-  monswitch            run the tray app and open its window
-  monswitch --tray     run it hidden in the tray; this is what start-at-login uses
-  monswitch run        the same as --tray, spelled the way it always was
-  monswitch list       show monitors and their current input value
-  monswitch set <n>    switch input now (decimal or 0x hex), e.g. monswitch set 0x0F
-  monswitch switch     do what the hotkey does, once
-  monswitch config     print the config file path
-  monswitch caps       dump each monitor's capability string (diagnostic)
+  MonSwitch            run the tray app and open its window
+  MonSwitch --tray     run it hidden in the tray; this is what start-at-login uses
+  MonSwitch run        the same as --tray, spelled the way it always was
+  MonSwitch list       show monitors and their current input value
+  MonSwitch set <n>    switch input now (decimal or 0x hex), e.g. MonSwitch set 0x0F
+  MonSwitch switch     do what the hotkey does, once
+  MonSwitch config     print the config file path
+  MonSwitch caps       dump each monitor's capability string (diagnostic)
   MonSwitch.exe /install   install for this user and start it at login; /uninstall reverses it
 
 config: {}",
@@ -198,7 +198,7 @@ fn tray_app(hidden: bool) -> Result<()> {
         // No UI is built for a third platform, and `ddc-hi` has no backend here
         // either, so this is a polite refusal rather than a compile error waiting
         // to happen.
-        bail!("no background mode on this platform: use `monswitch set <n>`")
+        bail!("no background mode on this platform: use `MonSwitch set <n>`")
     }
 }
 
@@ -245,7 +245,7 @@ fn main() {
         Some("list") => cmd_list(),
         Some("set") => args
             .get(1)
-            .ok_or_else(|| anyhow!("usage: monswitch set <value>"))
+            .ok_or_else(|| anyhow!("usage: MonSwitch set <value>"))
             .and_then(|s| parse_num(s))
             .and_then(|v| {
                 let pattern = load_config().ok().and_then(|c| c.monitor);

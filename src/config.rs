@@ -1,4 +1,4 @@
-//! The `monswitch.toml` schema and the template `monswitch config` writes.
+//! The `config.toml` schema and the template `MonSwitch config` writes.
 //!
 //! The CLI and both native UIs load and save through here: one schema, one
 //! on-disk key order, one atomic write path.
@@ -11,7 +11,7 @@ use std::{
     sync::OnceLock,
 };
 
-const TEMPLATE: &str = r#"# monswitch config
+const TEMPLATE: &str = r#"# MonSwitch config
 #
 # Key combo that switches the monitor away from THIS computer.
 # Modifiers: ctrl, alt (option on Mac), shift, super (Win / Cmd).
@@ -19,7 +19,7 @@ const TEMPLATE: &str = r#"# monswitch config
 hotkey = "ctrl+alt+shift+KeyM"
 
 # Input Select (VCP 0x60) value of the OTHER computer's input.
-# Find it with `monswitch list` while the other computer is on screen,
+# Find it with `MonSwitch list` while the other computer is on screen,
 # or use the number you already tested in ControlMyMonitor.
 target_input = 0x00
 
@@ -45,7 +45,7 @@ pub fn template() -> &'static str {
     TEMPLATE
 }
 
-/// Everything monswitch needs: what to press, what to write to the monitor.
+/// Everything MonSwitch needs: what to press, what to write to the monitor.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
